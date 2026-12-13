@@ -224,7 +224,7 @@ src_root="${src_root:-$HOME/opt}"
 easyai_dir="$src_root/easyai"
 llama_dir="$src_root/llama.cpp"
 whisper_dir="$src_root/whisper.cpp"
-easyai_repo="${easyai_repo:-https://github.com/solariun/easy.git}"
+easyai_repo="${easyai_repo:-https://github.com/solariun/easyai.git}"
 llama_repo="${llama_repo:-https://github.com/ggml-org/llama.cpp.git}"
 whisper_repo="${whisper_repo:-https://github.com/ggml-org/whisper.cpp.git}"
 easyai_ref=""                                 # empty = main; pass --ref <sha|tag>
@@ -1210,6 +1210,10 @@ fetch_repo() {
             if [[ -z "$ref" ]]; then
                 if ! git -C "$dir" pull --ff-only; then
                     warn "git pull --ff-only failed in $dir — local changes block the upgrade"
+                    git -C "$dir" status --short | head -20 >&2 || true
+                    # easyai carries this installer and every binary it installs:
+                    # going on would rebuild and reinstall the OLD sources.
+                    [[ "$dir" == "$easyai_dir" ]] && die "upgrade stopped: resolve the changes above (git -C $dir stash, or git -C $dir reset --hard origin/main to drop them) or pass --ref <sha>, then run again"
                     warn "resolve manually (git status / git stash / git reset) or pass --ref <sha>"
                 fi
             fi

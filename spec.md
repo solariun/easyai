@@ -3084,7 +3084,11 @@ PromptBox, PermissionDialog, QuestionDialog, PickerDialog),
     does nothing). Its `fetch_repo` runs `git submodule sync --recursive`
     and `update --init --recursive` after every clone, pull or `--ref`
     checkout; if the update fails it retries once with `--force` (restores
-    the pinned submodule commits) and stops with a message if that fails. The `cmake --install` installers (`install_easyai_macos.sh`,
+    the pinned submodule commits) and stops with a message if that fails.
+    A failed `git pull --ff-only` of the easyai checkout stops the install
+    (it lists the local changes and how to clear them) instead of
+    rebuilding the old sources; llama.cpp / whisper.cpp keep the warning.
+    The default clone URL is `https://github.com/solariun/easyai.git`. The `cmake --install` installers (`install_easyai_macos.sh`,
     `install_easyai_pi.sh`, `build_macos.sh --install`) get `easy-code`
     from the CMake install list and remove the old `easyai-cli` binary.
     CI checks out with `submodules: recursive`.
