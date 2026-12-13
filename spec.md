@@ -3075,6 +3075,19 @@ PromptBox, PermissionDialog, QuestionDialog, PickerDialog),
     256-colour palette) of the application against a scripted server; the
     README section "easy-code — your AI helper in the terminal" explains
     use step by step with them.
+16. **Install.** `scripts/install_easyai_server.sh` (run as the user, it
+    calls `sudo` itself; also with `--upgrade`) installs
+    `$prefix/bin/easy-code`, points the `ai` shortcut at it, removes the
+    old `$prefix/bin/easyai-cli` and `build/easyai-cli`, and renames
+    `/etc/easyai/easyai-cli.ini` and `$HOME/.easyai/easyai-cli.ini` to
+    `easy-code.ini` when no `easy-code.ini` exists (once; a second run
+    does nothing). Its `fetch_repo` runs `git submodule sync --recursive`
+    and `update --init --recursive` after every clone, pull or `--ref`
+    checkout; if the update fails it retries once with `--force` (restores
+    the pinned submodule commits) and stops with a message if that fails. The `cmake --install` installers (`install_easyai_macos.sh`,
+    `install_easyai_pi.sh`, `build_macos.sh --install`) get `easy-code`
+    from the CMake install list and remove the old `easyai-cli` binary.
+    CI checks out with `submodules: recursive`.
 
 ### Decisions
 

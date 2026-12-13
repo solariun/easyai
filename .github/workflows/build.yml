@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Clone llama.cpp (the installer's pinned llama_ref)
         run: bash scripts/ci_clone_llama.sh ../llama.cpp
@@ -40,6 +42,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Clone llama.cpp (the installer's pinned llama_ref)
         run: bash scripts/ci_clone_llama.sh ../llama.cpp
@@ -73,6 +77,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Clone llama.cpp (the installer's pinned llama_ref)
         run: bash scripts/ci_clone_llama.sh ../llama.cpp

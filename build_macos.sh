@@ -154,7 +154,7 @@ if command -v brew >/dev/null 2>&1; then
     openssl_root="$(brew --prefix openssl@3 2>/dev/null || true)"
 fi
 if [[ -z "$openssl_root" ]]; then
-    echo "==> brew openssl@3 not found — HTTPS in easyai-cli will be disabled."
+    echo "==> brew openssl@3 not found — HTTPS in easy-code will be disabled."
     echo "    install with: brew install openssl@3"
 fi
 
@@ -195,6 +195,8 @@ if [[ "$DO_INSTALL" == "1" ]]; then
     # at install time so the build directory doesn't need
     # reconfiguration when the operator points at a non-default prefix.
     $sudo_cmd cmake --install "$BUILD_DIR" --prefix "$INSTALL_PREFIX"
+    # easyai-cli was renamed easy-code (2026-12-13): drop the old binary.
+    $sudo_cmd rm -f "$INSTALL_PREFIX/bin/easyai-cli"
 
     echo
     echo "==> Installed to $INSTALL_PREFIX:"

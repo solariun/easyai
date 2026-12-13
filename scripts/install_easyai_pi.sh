@@ -286,7 +286,9 @@ fi
 # ---------------------------------------------------------------------------
 step "Installing to $PREFIX"
 cmake --install "$BUILD_DIR"
-log "binaries: $(ls "$PREFIX/bin" | grep -E '^easyai' | tr '\n' ' ')"
+# easyai-cli was renamed easy-code (2026-12-13): drop the old binary.
+rm -f "$PREFIX/bin/easyai-cli"
+log "binaries: $(ls "$PREFIX/bin" | grep -E '^easy' | tr '\n' ' ')"
 
 server_bin="$PREFIX/bin/easyai-server"
 [[ -x "$server_bin" ]] || die "easyai-server missing at $server_bin (build problem?)"

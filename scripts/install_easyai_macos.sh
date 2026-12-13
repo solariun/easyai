@@ -316,6 +316,11 @@ else
         log "$PREFIX is not writeable as $USER — using sudo"
         sudo cmake --install "$BUILD_DIR"
     fi
+    # easyai-cli was renamed easy-code (2026-12-13): drop the old binary.
+    if [[ -e "$PREFIX/bin/easyai-cli" ]]; then
+        log "removing the old binary $PREFIX/bin/easyai-cli (now easy-code)"
+        rm -f "$PREFIX/bin/easyai-cli" 2>/dev/null || sudo rm -f "$PREFIX/bin/easyai-cli"
+    fi
     log "installed: $(ls "$PREFIX/bin" 2>/dev/null | tr '\n' ' ')"
 fi
 

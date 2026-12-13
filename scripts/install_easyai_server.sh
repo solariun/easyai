@@ -6,7 +6,7 @@
 #   1. Installs build deps (CMake/Ninja/git/pkg-config + libcurl) and the
 #      backend SDK that matches your hardware (Vulkan / CUDA / ROCm-HIP).
 #   2. Clones llama.cpp + whisper.cpp + easyai (or uses existing sibling dirs).
-#   3. Builds easyai (libeasyai + easyai-local + easyai-cli + easyai-server
+#   3. Builds easyai (libeasyai + easyai-local + easy-code + easyai-server
 #      + easyai-agent + easyai-recipes + easyai-chat + the unit tests, run
 #      with ctest) with the selected GPU backend.
 #   4. Installs the binaries to $prefix/bin.
@@ -261,7 +261,7 @@ do_force=0                                    # --force: superset of
                                               # touch it.
 do_enable_now=0
 do_avahi=1
-do_presets=1                                  # symlink easyai-cli → /usr/bin/ai
+do_presets=1                                  # symlink easy-code → /usr/bin/ai
 do_model=1
 do_upgrade=0
 copy_model=0
@@ -491,7 +491,7 @@ mlock=1                                       # pin small CPU residue (embedding
 # tight or the model is loaded from a slow disk.
 no_mmap=1
 # HTTP read+write timeout for the listen socket AND the MCP-client connection.
-# 86400 (24 h) matches easyai-cli's default --timeout, so multi-hour agentic
+# 86400 (24 h) matches easy-code's default --timeout, so multi-hour agentic
 # sessions don't get cut by either side.  Reduce for public-facing servers
 # where slow-loris resilience matters more than long-thinking-turn support.
 http_timeout=86400
@@ -1223,6 +1223,18 @@ fetch_repo() {
         log "checking out ref '$ref' in $dir"
         git -C "$dir" checkout "$ref"
     fi
+    # easyai carries Graphicx (easy-code's UI) as a submodule; a ref or a
+    # pull can move its commit, so sync and update after every checkout.
+    if [[ -f "$dir/.gitmodules" ]]; then
+        log "git submodule sync + update --init --recursive in $dir"
+        git -C "$dir" submodule sync --recursive
+        if ! git -C "$dir" submodule update --init --recursive; then
+            # The submodules are vendored sources: put the pinned commits back.
+            warn "submodule update failed in $dir — restoring the pinned submodule commits (--force)"
+            git -C "$dir" submodule update --init --recursive --force \
+                || die "git submodule update failed in $dir — check 'git -C $dir submodule status'"
+        fi
+    fi
     # Show the resulting HEAD so logs make the upgrade visible.
     local head_short
     head_short=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || echo "?")
@@ -1443,7 +1455,7 @@ fi
 if [[ $do_build -eq 1 ]]; then
     log "installing binaries to $install_prefix/bin"
     sudo install -Dm755 "$easyai_dir/build/easyai-server"  "$install_prefix/bin/easyai-server"
-    sudo install -Dm755 "$easyai_dir/build/easyai-cli"     "$install_prefix/bin/easyai-cli"
+    sudo install -Dm755 "$easyai_dir/build/easy-code"      "$install_prefix/bin/easy-code"
     sudo install -Dm755 "$easyai_dir/build/easyai-local"   "$install_prefix/bin/easyai-local"   || true
     sudo install -Dm755 "$easyai_dir/build/easyai-agent"   "$install_prefix/bin/easyai-agent"   || true
     sudo install -Dm755 "$easyai_dir/build/easyai-chat"    "$install_prefix/bin/easyai-chat"    || true
@@ -1543,8 +1555,26 @@ if [[ $do_build -eq 1 ]]; then
     fi
 
     if [[ $do_presets -eq 1 ]]; then
-        log "installing easyai-cli as 'ai' shortcut → $install_prefix/bin/ai"
-        sudo ln -sf "$install_prefix/bin/easyai-cli" "$install_prefix/bin/ai"
+        log "installing easy-code as 'ai' shortcut → $install_prefix/bin/ai"
+        sudo ln -sf "$install_prefix/bin/easy-code" "$install_prefix/bin/ai"
+    fi
+
+    # ---- easyai-cli → easy-code (renamed 2026-12-13) -----------------------
+    # Nothing builds easyai-cli any more: drop the old binary (and the copy
+    # an old build tree keeps), and carry its INI over once so `ai` keeps
+    # its server, key and model.
+    if [[ -e "$install_prefix/bin/easyai-cli" ]]; then
+        log "removing the old binary $install_prefix/bin/easyai-cli (now easy-code)"
+        sudo rm -f "$install_prefix/bin/easyai-cli"
+    fi
+    rm -f "$easyai_dir/build/easyai-cli" 2>/dev/null || true
+    if [[ -f "$config_dir/easyai-cli.ini" && ! -e "$config_dir/easy-code.ini" ]]; then
+        log "renaming $config_dir/easyai-cli.ini → easy-code.ini"
+        sudo mv "$config_dir/easyai-cli.ini" "$config_dir/easy-code.ini"
+    fi
+    if [[ -f "$HOME/.easyai/easyai-cli.ini" && ! -e "$HOME/.easyai/easy-code.ini" ]]; then
+        log "renaming $HOME/.easyai/easyai-cli.ini → easy-code.ini"
+        mv "$HOME/.easyai/easyai-cli.ini" "$HOME/.easyai/easy-code.ini"
     fi
 
     # ---- llama.cpp tool binaries ------------------------------------------
@@ -2023,7 +2053,7 @@ allow_bash      = off
 max_body        = 8388608
 
 # HTTP read+write timeout for BOTH the listen socket AND the MCP-client
-# connection. 86400 (24 h) matches easyai-cli's --timeout default, so
+# connection. 86400 (24 h) matches easy-code's --timeout default, so
 # multi-hour agentic sessions don't get cut by either side. Reduce for
 # public-facing servers where slow-loris resilience matters more than
 # long-thinking-turn support.
@@ -3560,7 +3590,7 @@ log "DONE."
 echo
 scheme="$([[ $do_tls -eq 1 ]] && echo https || echo http)"
 printf '  binary    : %s\n' "$install_prefix/bin/easyai-server"
-printf '  shortcut  : %s\n' "$install_prefix/bin/ai (-> easyai-cli)"
+printf '  shortcut  : %s\n' "$install_prefix/bin/ai (-> easy-code)"
 printf '  service   : %s\n' "$service_name"
 printf '  webui     : %s://%s:%s/\n' "$scheme" \
     "$([[ "$service_host" == "0.0.0.0" ]] && hostname || echo "$service_host")" "$service_port"
