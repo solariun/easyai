@@ -26,7 +26,7 @@ the lib surface.
 | Binary               | What it gives you                                                                                                                                  |
 |----------------------|----------------------------------------------------------------------------------------------------------------------------------------------------|
 | `easyai-local`       | Local-only REPL: loads a GGUF in-process via `easyai::Engine` (driven through `easyai::Session`). Drop-in `llama-cli` replacement — one-shot scripting (`-p`), tools, presets, optional `<think>` strip, sandboxed `*_file` tools, opt-in `bash` tool. |
-| `easyai-cli`         | Agentic OpenAI-protocol client — no local model.  Full-screen chat **TUI** (opencode-style look & feel: markdown, live tool rows with diffs, `/`-command + `@`-file completion, themes — default for interactive terminals; `--plain` for the legacy line REPL), `--shell` (hybrid AI shell), or `-p` one-shot.  Full sampling control (`--temperature`, `--top-p`, `--top-k`, `--min-p`, `--repeat-penalty`, `--frequency-penalty`, `--presence-penalty`, `--seed`, `--max-tokens`, `--stop`), plan tool, server-management subcommands (`--list-models`, `--list-tools`, `--health`, `--props`, `--metrics`, `--set-preset`).  HTTPS via OpenSSL; `--insecure-tls` / `--ca-cert` for dev/internal CAs.  Full doc: [`easyai-cli.md`](easyai-cli.md). |
+| `easy-code`          | **Your AI helper in the terminal** (formerly `easyai-cli`) — talks to any OpenAI-protocol server, no local model.  Works like a coding agent in the folder you start it in: reads and changes files and runs commands, **asking before it changes anything** (four modes: ask / edits / plan / auto).  Full-screen [Graphicx](https://github.com/solariun/Graphicx) app with a first-run Setup page, Settings (F2), Help (F1) and the Models manager (F3); markdown, diffs, `/`-commands, `@`-files, themes.  `--plain` line REPL, `--shell` hybrid AI shell, `-p` one-shot.  Full sampling control, plan tool, server-management subcommands (`--list-models`, `--list-tools`, `--health`, `--props`, `--metrics`, `--set-preset`).  HTTPS via OpenSSL.  Full doc: [`easy-code.md`](easy-code.md). |
 | `easyai-server`      | Drop-in `llama-server` replacement: OpenAI-compat HTTP **with full SSE streaming**, embedded SvelteKit webui, Bearer auth, Prometheus `/metrics`, KV-cache controls, flash-attn, mlock, **models larger than memory** (MoE experts paged from disk with a GPU hot-expert cache — `memory_mode`).  Built-in **[MODELS dashboard](MODELS.md)** (`/models`) — native hardware-aware model recommendations, local-model parameters + in-process hot-swap, a GGUF download manager and a whisper voice-model panel, password-gated.  Speaks MCP, OpenAI, Ollama and OpenAI audio (`/v1/audio/transcriptions`, `/v1/audio/speech` with Kokoro-82M in C++, mic chip in the chat) from one process; optional TLS.  Carries the always-listening **voice assistant** ("hello Max" / "olá Max" on the box's own mic and speaker, Linux ALSA / macOS CoreAudio, no third-party libs; 1.5 s pause, three sounds, answer spoken with a male pt-BR / en voice, thinking off, tools run inside; `[ASSISTANT] enabled = on`, a dashboard tab with every device, voice and key) — a separate `easyai-assistant` binary until 2026-11-14.  Full docs: [`easyai-server.md`](easyai-server.md), [`easyai-assistant.md`](easyai-assistant.md). |
 | `easyai-mcp-server`  | **Standalone Model Context Protocol provider — no model loaded.** Same tool catalogue as `easyai-server` (built-ins + knowledge tools + external-tools), exposed over `POST /mcp` with a configurable cpp-httplib worker pool (`--threads`) and an in-flight `tools/call` cap (`--max-concurrent-calls`) for thousands-of-clients deployments.  Full doc: [`easyai-mcp-server.md`](easyai-mcp-server.md). |
 | `easyai-library-demo`| Five-line `easyai::Session` template — pair with [`LIB_GUIDE.md`](LIB_GUIDE.md).  The smallest "build an agent, register a tool, chat" program in the repo. |
@@ -53,10 +53,10 @@ easyai is more than a library — it's a **complete, self-hostable AI stack** wi
   run or slink a model from `/models` without a restart. Full SSE streaming,
   Prometheus `/metrics`, Bearer auth, KV-cache / flash-attn knobs. Speaks **MCP, OpenAI
   and Ollama** from one process. A drop-in `llama-server`, supercharged.
-- 💬 **easyai-cli** — a gorgeous full-screen agent **TUI** (markdown, live tool rows
-  with diffs, `/`-commands, `@`-file completion, themes), a hybrid **AI shell**
-  (`--shell`), or one-shot `-p` scripting — against any OpenAI-protocol endpoint, with
-  full sampling control and server-management subcommands.
+- 💬 **easy-code** — your **AI helper in the terminal**, for everyone, no developer
+  skills needed: say what you want in plain words and it reads, changes and runs
+  things in the current folder — **asking you first**. Setup, Settings, Help and the
+  Models manager are all on screen ([how to use it](#-easy-code--your-ai-helper-in-the-terminal)).
 - 🔌 **easyai-mcp-server** — expose the **entire toolset as an MCP provider** that any
   agent (Claude Desktop, Cursor, …) can call, with a tunable worker pool for
   thousands-of-clients deployments.
@@ -86,6 +86,129 @@ Full catalogue and safety model: **[`AI_TOOLS.md`](AI_TOOLS.md)**.
 > hardened unit, optional `--enable-verbose`, drop-in compat with
 > `install_llama_server.sh`).
 
+## 💬 easy-code — your AI helper in the terminal
+
+`easy-code` (formerly `easyai-cli`) works like a coding agent: start it in a
+folder, say what you want in plain words, and it reads the files, changes them
+and runs commands to get it done. **It asks before it changes anything.**
+Everything is on screen — no flags to learn.
+
+<p align="center">
+  <img src="resources/screenshots/easy-code-setup.png" width="48%" alt="first start: Setup page">
+  <img src="resources/screenshots/easy-code-welcome.png" width="48%" alt="welcome screen">
+</p>
+
+### 1. Start it
+
+```bash
+cd ~/my-project
+easy-code
+```
+
+The first time, a **Setup** page asks for the server address (for example
+`http://ai-box.local:8080`), an optional API key and the model. **Test
+connection**, then **Save and start** — it is saved to
+`~/.easyai/easy-code.ini` (readable only by you). Next time it starts straight
+in the chat. Already have a server? `easy-code --url http://ai-box.local:8080`.
+
+### 2. Ask
+
+Type what you want and press **Enter**: *"explain what this folder contains"*,
+*"change the greeting in main.cpp"*, *"build it and run the tests"*. Answers come
+with markdown, tables and code. Before a file changes you see the **diff with
+real line numbers**; before a command runs you see the **exact command**:
+
+<p align="center">
+  <img src="resources/screenshots/easy-code-edit.png" width="48%" alt="edit permission with diff">
+  <img src="resources/screenshots/easy-code-command.png" width="48%" alt="command permission">
+</p>
+
+Pick **1. Yes**, **2. Yes, and don't ask again** (this session), or **3. No**
+(Esc) and type what to do instead. When the assistant needs a decision it asks
+you with choices:
+
+<p align="center">
+  <img src="resources/screenshots/easy-code-result.png" width="48%" alt="finished task">
+  <img src="resources/screenshots/easy-code-question.png" width="48%" alt="question from the assistant">
+</p>
+
+### 3. What it may do without asking — Shift+Tab
+
+| Mode | Reads, searches | Changes files | Runs commands |
+|------|-----------------|---------------|---------------|
+| **ask** (default) | yes | asks | asks |
+| **edits** | yes | yes | asks |
+| **plan** | yes | no — read-only | no |
+| **auto** | yes | yes | yes (throw-away folders only) |
+
+"Don't ask again" for a command covers only **simple** commands with the same
+first word (`ls`, `cmake …`) — never ones chained with `;`, `&&`, `|`, `$( )` or
+redirections.
+
+### 4. Keys and shortcuts
+
+| Key | What it does |
+|-----|--------------|
+| Enter | send |
+| Shift+Enter / Ctrl+J (or `\` at the end) | new line |
+| ↑ / ↓ | earlier prompts |
+| Esc | stop the answer · back to the chat |
+| Shift+Tab | change the mode (table above) |
+| Ctrl+P | all commands |
+| Ctrl+R / Ctrl+O | show/hide thinking / full tool output |
+| Ctrl+C | clear the prompt; twice to quit |
+| PgUp / PgDn, mouse wheel | scroll |
+| F1 / F2 / F3 | Help / Settings / Models |
+
+Start a line with **`/`** for a command, **`@`** to name a file (Tab completes),
+**`!`** to run a shell command yourself (its output goes with your next
+message), or **`#`** to add a note to `AGENTS.md` (instructions it reads at start).
+
+<p align="center">
+  <img src="resources/screenshots/easy-code-commands.png" width="48%" alt="slash command completion">
+  <img src="resources/screenshots/easy-code-models.png" width="48%" alt="Models page">
+</p>
+
+| Command | What it does |
+|---------|--------------|
+| `/help` | keys, commands and modes |
+| `/model` | choose the model |
+| `/mode` | ask, edits, plan or auto |
+| `/init` | write `AGENTS.md` describing this folder |
+| `/memory` | edit `AGENTS.md` in your editor |
+| `/compact` | summarize the conversation to free context |
+| `/todos` | show the todo list |
+| `/tools` | list the tools the assistant can use |
+| `/manager` | the Models page: status, local models, recommendations, downloads |
+| `/settings` | server, key, model, colours, default mode |
+| `/theme` | choose the colours |
+| `/export` | save the conversation as markdown |
+| `/clear` | start a new conversation |
+| `/exit` | quit |
+
+### 5. Scripts and other ways in
+
+```bash
+easy-code -p "summarise the last commit"
+```
+
+```bash
+{ echo "review this change:"; git diff; } | easy-code
+```
+
+```bash
+easy-code --plain
+```
+
+```bash
+easy-code --chat-only
+```
+
+`-p` answers once and exits; with no `-p`, piped input is the question; `--plain` is the line-by-line REPL;
+`--shell` is the hybrid AI shell; `--chat-only` turns off files and commands;
+`--permission-mode edits` picks the starting mode. All options:
+[`easy-code.md`](easy-code.md).
+
 ---
 
 ## What's new
@@ -93,6 +216,20 @@ Full catalogue and safety model: **[`AI_TOOLS.md`](AI_TOOLS.md)**.
 A running log of user-facing changes. Latest first — keep this list
 current as features land so anyone returning to the repo (or
 landing on it for the first time) sees what shipped recently.
+
+### 2026-12-13 — `easyai-cli` is now `easy-code`, rebuilt on Graphicx
+
+The terminal client is renamed **`easy-code`** and rebuilt as a full-screen
+[Graphicx](https://github.com/solariun/Graphicx) app (git submodule in
+`third_party/Graphicx`; every CMake configure runs `git submodule sync` +
+`update --init --recursive`, opt out with `-DEASYAI_SUBMODULE_UPDATE=OFF`).
+It works like a coding agent in the folder it starts in and **asks before
+changing anything** (modes ask / edits / plan / auto, Shift+Tab). New: a
+first-run Setup page, Settings (F2), Help (F1), the Models manager as a page
+(F3, was `--llm-manager`), question dialogs, `!` shell, `#` notes, `/init`.
+Every flag and INI key of `easyai-cli` still works; the INI is now
+`easy-code.ini`, with new keys `chat_only` and `permission_mode`. See
+[how to use it](#-easy-code--your-ai-helper-in-the-terminal).
 
 ### 2026-11-22 — `--upgrade` follows a `glslc` change on its own
 

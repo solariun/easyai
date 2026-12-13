@@ -1,19 +1,23 @@
-// services/cli_remote.cpp — full agentic OpenAI-protocol CLI built on
-// libeasyai-cli.  Talks to any /v1/chat/completions endpoint (our
+// services/easy_code.cpp — easy-code (formerly easyai-cli): the agentic
+// OpenAI-protocol client built on libeasyai.  On a terminal it runs the
+// full-screen Graphicx application (services/easy_code_tui.cpp); otherwise
+// the one-shot / REPL / --shell / management surfaces below.  Talks to any
+// /v1/chat/completions endpoint (our
 // easyai-server, llama-server, OpenAI itself).  Tools execute LOCALLY
 // in this process — the model picks which tool to call, the Client
 // dispatches it, and the result is fed back into the conversation.
 //
 // Modes:
-//   easyai-cli-remote --url URL [-p PROMPT]        one-shot (exits after)
-//   easyai-cli-remote --url URL                    interactive REPL
-//   easyai-cli-remote --url URL --shell             hybrid AI shell
-//   easyai-cli-remote --url URL --list-models      management subcommand
-//   easyai-cli-remote --url URL --list-tools       management subcommand
-//   easyai-cli-remote --url URL --health           management subcommand
-//   easyai-cli-remote --url URL --props            management subcommand
-//   easyai-cli-remote --url URL --metrics          management subcommand
-//   easyai-cli-remote --url URL --set-preset NAME  management subcommand
+//   easy-code --url URL [-p PROMPT]        one-shot (exits after)
+//   easy-code [--url URL]                  full-screen application (terminal)
+//   easy-code --url URL --plain            interactive line REPL
+//   easy-code --url URL --shell             hybrid AI shell
+//   easy-code --url URL --list-models      management subcommand
+//   easy-code --url URL --list-tools       management subcommand
+//   easy-code --url URL --health           management subcommand
+//   easy-code --url URL --props            management subcommand
+//   easy-code --url URL --metrics          management subcommand
+//   easy-code --url URL --set-preset NAME  management subcommand
 //
 // Built-in tools (off by default in the model's choice list — supplied so
 // it CAN call them):
@@ -60,10 +64,12 @@
 #include "easyai/tui.hpp"
 #include "easyai/ui.hpp"
 
+#include "easy_code_tui.hpp"
+
 // Shown on the TUI home screen. Tracks the CMake project version by
 // hand — the CLI deliberately has no configure-time header generation.
-#ifndef EASYAI_CLI_VERSION_STR
-#define EASYAI_CLI_VERSION_STR "0.1.0"
+#ifndef EASY_CODE_VERSION_STR
+#define EASY_CODE_VERSION_STR "0.1.0"
 #endif
 
 #include <algorithm>
@@ -115,16 +121,16 @@ inline void vlog(const char * fmt, ...) {
 // ===========================================================================
 // Session persistence — `.easyai_session` in cwd
 // ---------------------------------------------------------------------------
-// Every easyai-cli invocation drops a `.easyai_session` file in the
+// Every easy-code invocation drops a `.easyai_session` file in the
 // current working directory, atomically updated after each chat() turn
 // and after every history-mutating slash command (/clear, /reset,
 // /compress).  The file is the raw JSON array produced by
 // Client::dump_history() — OpenAI-shape messages, no envelope.
 //
-//   easyai-cli                  -> fresh history, save on every turn
-//   easyai-cli --continue       -> load existing .easyai_session first
+//   easy-code                  -> fresh history, save on every turn
+//   easy-code --continue       -> load existing .easyai_session first
 //                                  (warn if none; start fresh)
-//   easyai-cli --continue \
+//   easy-code --continue \
 //              --compress       -> load, ask the model for a lossless
 //                                  recap of the conversation, replace
 //                                  history with the recap, save
@@ -713,12 +719,19 @@ struct Options {
     bool        theme_cli_set    = false;
     bool        agents_md        = true;
     bool        agents_md_cli_set = false;
+    // Application only: the work folder (cwd / --sandbox) gets the file,
+    // bash and evaluate tools behind the permission modes. --chat-only /
+    // [cli] chat_only = on keeps the old no-file-tools default.
+    bool        chat_only        = false;
+    bool        chat_only_cli_set = false;
+    std::string permission_mode  = "ask";      // ask | edits | plan | auto
+    bool        permission_mode_cli_set = false;
     bool        use_tui          = false;   // resolved in main()
 
     // INI overlay (CLI > INI > hardcoded). Default is resolved at load
-    // time via a layered lookup: $HOME/.easyai/easyai-cli.ini first
-    // (per-user, the common case — easyai-cli runs as your user, not a
-    // service), /etc/easyai/easyai-cli.ini as fallback (system-wide).
+    // time via a layered lookup: $HOME/.easyai/easy-code.ini first
+    // (per-user, the common case — easy-code runs as your user, not a
+    // service), /etc/easyai/easy-code.ini as fallback (system-wide).
     // --config <path> bypasses the layers and pins one file. An empty
     // resolved path means "no INI found" and the CLI runs on defaults.
     std::string config_path;            // populated by resolve_config_path()
@@ -1025,8 +1038,8 @@ void usage(const char * argv0) {
 "                                without mutating the source file.\n"
 "    --config PATH              INI overlay (CLI > INI > hardcoded). Without\n"
 "                                this flag the CLI looks in layers:\n"
-"                                  1. $HOME/.easyai/easyai-cli.ini  (per-user)\n"
-"                                  2. /etc/easyai/easyai-cli.ini    (fallback)\n"
+"                                  1. $HOME/.easyai/easy-code.ini  (per-user)\n"
+"                                  2. /etc/easyai/easy-code.ini    (fallback)\n"
 "                                  3. <none>                        (defaults)\n"
 "                                --config <path> pins one file; a missing\n"
 "                                explicit path prints a warning and falls\n"
@@ -1034,18 +1047,32 @@ void usage(const char * argv0) {
 "                                accepts every flag below as a snake_case key\n"
 "                                (url, api_key, model, temperature, top_p,\n"
 "                                tools, sandbox, allow_bash, …). See\n"
-"                                easyai-cli.md §5 for the full table and\n"
-"                                resources/easyai-cli.ini.example for a\n"
+"                                easy-code.md §5 for the full table and\n"
+"                                resources/easy-code.ini.example for a\n"
 "                                pristine reference file to copy.\n"
-"    --plain                    use the legacy line REPL instead of the\n"
-"                                full-screen chat TUI. The TUI is the\n"
-"                                default for interactive terminal runs;\n"
-"                                non-TTY / --quiet / one-shot runs fall\n"
-"                                back automatically. INI: [cli] tui = off.\n"
-"    --tui                      force the full-screen TUI on (overrides an\n"
-"                                INI [cli] tui = off).\n"
-"    --theme NAME               TUI color theme: opencode (default) |\n"
-"                                opencode-light. INI: [cli] theme = NAME.\n"
+"    --plain                    use the line REPL instead of the full-screen\n"
+"                                application. The application is the\n"
+"                                default on a terminal; non-TTY / --quiet /\n"
+"                                one-shot runs fall back automatically.\n"
+"                                INI: [cli] tui = off.\n"
+"    --tui                      force the full-screen application on\n"
+"                                (overrides an INI [cli] tui = off).\n"
+"    --theme NAME               colours: opencode (default) | opencode-light\n"
+"                                | amber | orange | lime | green | cyan | vfd\n"
+"                                | blue | violet | rose | mono | light.\n"
+"                                INI: [cli] theme = NAME.\n"
+"    --permission-mode MODE     application only: what easy-code may do\n"
+"                                without asking. ask (default: asks before\n"
+"                                every file change and command) | edits\n"
+"                                (file changes run, commands ask) | plan\n"
+"                                (read-only) | auto (never asks).\n"
+"                                Shift+Tab cycles it while running.\n"
+"                                INI: [cli] permission_mode = MODE.\n"
+"    --chat-only                application only: no file, bash or python\n"
+"                                tools unless --sandbox / --allow-bash /\n"
+"                                --tools ask for them (the application\n"
+"                                otherwise works in the current folder).\n"
+"                                INI: [cli] chat_only = on.\n"
 "    --no-agents-md             skip AGENTS.md discovery (cwd upwards +\n"
 "                                ~/.config/easyai/AGENTS.md are otherwise\n"
 "                                injected as [project-instructions]).\n"
@@ -1170,6 +1197,9 @@ bool parse_args(int argc, char ** argv, Options & o) {
         else if (a == "--theme")           { o.theme = need(i, "--theme");
                                              o.theme_cli_set = true; }
         else if (a == "--no-agents-md")    { o.agents_md = false; o.agents_md_cli_set = true; }
+        else if (a == "--chat-only")       { o.chat_only = true; o.chat_only_cli_set = true; }
+        else if (a == "--permission-mode") { o.permission_mode = need(i, "--permission-mode");
+                                             o.permission_mode_cli_set = true; }
         else if (a == "--use-google")     { o.use_google = true; o.use_google_cli_set = true; }
         else if (a == "--external-tools") { o.external_tools_dir = need(i, "--external-tools"); o.external_tools_cli_set = true; }
         else if (a == "--memory" ||
@@ -1278,7 +1308,7 @@ bool parse_args(int argc, char ** argv, Options & o) {
         else if (a == "-h" || a == "--help") { usage(argv[0]); std::exit(0); }
         else if (!a.empty() && a[0] != '-' && o.prompt.empty()) {
             // Positional argument is treated as the one-shot prompt, so
-            // `easyai-cli-remote --url ai.local "what date is today?"`
+            // `easy-code --url ai.local "what date is today?"`
             // works without the explicit -p / --prompt flag.  Multiple
             // positionals get joined with a space.
             o.prompt = a;
@@ -1312,8 +1342,8 @@ bool parse_args(int argc, char ** argv, Options & o) {
     // INI overlay: precedence is CLI > INI > hardcoded.
     //
     // Path resolution (when --config wasn't given):
-    //   1. $HOME/.easyai/easyai-cli.ini   — per-user, primary location
-    //   2. /etc/easyai/easyai-cli.ini     — system-wide fallback
+    //   1. $HOME/.easyai/easy-code.ini   — per-user, primary location
+    //   2. /etc/easyai/easy-code.ini     — system-wide fallback
     //   3. <none>                         — run on defaults
     //
     // --config <path> bypasses the layers and pins one file; if it's
@@ -1325,9 +1355,9 @@ bool parse_args(int argc, char ** argv, Options & o) {
         const char * home = std::getenv("HOME");
         std::string user_path;
         if (home && *home) {
-            user_path = std::string(home) + "/.easyai/easyai-cli.ini";
+            user_path = std::string(home) + "/.easyai/easy-code.ini";
         }
-        const std::string system_path = "/etc/easyai/easyai-cli.ini";
+        const std::string system_path = "/etc/easyai/easy-code.ini";
         std::error_code ec;
         if (!user_path.empty() && std::filesystem::exists(user_path, ec)) {
             o.config_path = user_path;
@@ -1340,14 +1370,14 @@ bool parse_args(int argc, char ** argv, Options & o) {
         std::error_code ec;
         if (!std::filesystem::exists(o.config_path, ec)) {
             std::fprintf(stderr,
-                "easyai-cli: --config %s not found; continuing on defaults\n",
+                "easy-code: --config %s not found; continuing on defaults\n",
                 o.config_path.c_str());
             o.config_path.clear();
         }
     }
     if (o.verbose && !o.config_path.empty()) {
         std::fprintf(stderr,
-            "easyai-cli: loading config from %s\n", o.config_path.c_str());
+            "easy-code: loading config from %s\n", o.config_path.c_str());
     }
 
     // A missing INI file is NOT an error — load_ini_file returns an
@@ -1358,13 +1388,13 @@ bool parse_args(int argc, char ** argv, Options & o) {
             easyai::config::load_ini_file(o.config_path, ini_err);
         if (!ini_err.empty()) {
             std::fprintf(stderr,
-                "easyai-cli: %s warnings:\n%s\n",
+                "easy-code: %s warnings:\n%s\n",
                 o.config_path.c_str(), ini_err.c_str());
         }
         auto warn_bad = [&](const char * key, const std::string & v,
                             const char * expected, const char * keeping) {
             std::fprintf(stderr,
-                "easyai-cli: %s [cli] %s=%s — expected %s; keeping default %s\n",
+                "easy-code: %s [cli] %s=%s — expected %s; keeping default %s\n",
                 o.config_path.c_str(), key, v.c_str(), expected, keeping);
         };
         auto load_bool_flag = [&](const char * key, bool & target,
@@ -1498,6 +1528,8 @@ bool parse_args(int argc, char ** argv, Options & o) {
         }
         load_str_flag  ("theme",          o.theme,          o.theme_cli_set);
         load_bool_flag ("agents_md",      o.agents_md,      o.agents_md_cli_set);
+        load_bool_flag ("chat_only",      o.chat_only,      o.chat_only_cli_set);
+        load_str_flag  ("permission_mode", o.permission_mode, o.permission_mode_cli_set);
 
         // ----- Sampling / penalty (sentinel-driven) -------------------
         load_float_sentinel("temperature",       o.temperature,       -1.0f);
@@ -1572,6 +1604,13 @@ bool parse_args(int argc, char ** argv, Options & o) {
             }
         }
     }
+    if (o.permission_mode != "ask" && o.permission_mode != "edits"
+        && o.permission_mode != "plan" && o.permission_mode != "auto") {
+        std::fprintf(stderr,
+            "easy-code: permission mode \"%s\" is invalid — valid: ask, "
+            "edits, plan, auto. Using \"ask\".\n", o.permission_mode.c_str());
+        o.permission_mode = "ask";
+    }
     return true;
 }
 
@@ -1592,7 +1631,8 @@ const std::vector<std::string> kDefaultTools = {
 void register_tools(easyai::Client & cli,
                     easyai::Plan & plan,
                     const Options & o,
-                    const Style & st) {
+                    const Style & st,
+                    std::set<std::string> * external_names = nullptr) {
     auto wants = [&](const std::string & name) {
         if (o.tools_enabled.empty()) {
             for (const auto & d : kDefaultTools) if (d == name) return true;
@@ -1740,6 +1780,7 @@ void register_tools(easyai::Client & cli,
             // Honour --tools allowlist if the operator passed one.
             if (!o.tools_enabled.empty()
                     && o.tools_enabled.count(t.name) == 0) continue;
+            if (external_names) external_names->insert(t.name);
             cli.add_tool(std::move(t));
         }
     }
@@ -1762,13 +1803,13 @@ void register_tools(easyai::Client & cli,
                 continue;
             if (spec.url.empty()) {
                 std::fprintf(stderr,
-                    "easyai-cli: [REMOTE_MODEL_%s] enabled but has no url "
+                    "easy-code: [REMOTE_MODEL_%s] enabled but has no url "
                     "— skipping\n", spec.name.c_str());
                 continue;
             }
             cli.add_tool(easyai::tools::remote_model(spec));
             if (o.verbose) {
-                vlog("%s[easyai-cli-remote]%s remote-model peer ai-%s "
+                vlog("%s[easy-code]%s remote-model peer ai-%s "
                      "enabled -> %s (model=%s)\n",
                      st.dim(), st.reset(), spec.name.c_str(),
                      spec.url.c_str(),
@@ -1803,7 +1844,7 @@ void register_tools(easyai::Client & cli,
     }
 
     if (o.verbose) {
-        vlog("%s[easyai-cli-remote]%s registered %zu tool(s):\n",
+        vlog("%s[easy-code]%s registered %zu tool(s):\n",
              st.dim(), st.reset(), cli.tools().size());
         for (const auto & t : cli.tools()) {
             // Squash the JSON schema down to a single line for the log.
@@ -1969,7 +2010,7 @@ int run_one(easyai::Client & cli, easyai::Plan & plan,
         && prompt_wants_file_write(prompt)
         && !client_has_tool(cli, "fs")) {
         std::fprintf(stderr,
-            "%s[easyai-cli-remote] tip:%s your prompt looks like it wants "
+            "%s[easy-code] tip:%s your prompt looks like it wants "
             "the model to write a file, but the `fs` tool is NOT registered. "
             "Pass %s--sandbox DIR%s to give the model file read+write access "
             "scoped to DIR (or %s--tools fs%s explicitly). "
@@ -2017,7 +2058,7 @@ int run_one(easyai::Client & cli, easyai::Plan & plan,
         std::string save_err;
         if (!save_session(cli, o.session_file, &save_err)) {
             std::fprintf(stderr,
-                "%s[easyai-cli] warning:%s checkpoint "
+                "%s[easy-code] warning:%s checkpoint "
                 "session file: %s\n",
                 st.yellow(), st.reset(), save_err.c_str());
         }
@@ -2375,102 +2416,97 @@ int run_shell(easyai::Client & cli, easyai::Plan & plan,
     return 0;
 }
 
-// ---- interactive TUI (opencode-style full-screen chat) --------------------
+// ---- full-screen application (Graphicx) -------------------------------------
 //
-// Presentation swap only: same Client, same tools, same session file,
-// same system prompt as the legacy REPL. The TUI owns the terminal for
-// the duration, so stderr (easyai::log retries, bash mirrors) is
-// parked on /dev/null while it runs — a --log-file keeps capturing
-// everything through its own FILE*.
-easyai::manager::Options manager_options(const Options & o);  // defined below
+// Same Client, tools, session file and system prompt as the line REPL.
+// The application owns the terminal for the duration, so stderr
+// (easyai::log retries) is parked on /dev/null while it runs — a
+// --log-file keeps capturing everything through its own FILE*.
+std::unique_ptr<easyai::Client> make_side_client(const Options & o, const std::string & url,
+                                                 const std::string & api_key) {
+    std::unique_ptr<easyai::Client> c(new easyai::Client());
+    if (!url.empty()) c->endpoint(url);
+    if (!api_key.empty()) c->api_key(api_key);
+    c->model(o.model).timeout_seconds(o.timeout).http_retries(0);
+    if (o.tls_insecure)          c->tls_insecure(true);
+    if (!o.tls_ca_path.empty())  c->ca_cert_path(o.tls_ca_path);
+    return c;
+}
 
-int run_tui(easyai::Client & cli, easyai::Plan & plan, const Options & o) {
-    // The footer badge is always on — give it a real ctx denominator
-    // from the start instead of waiting for the first turn's timings.
-    // One GET /props (n_ctx lives at default_generation_settings.n_ctx,
-    // llama-server-compatible), zero retries so a down server doesn't
-    // stall the TUI boot.  Resume-with-meta already restored real
-    // numbers — don't overwrite those.
-    if (cli.last_n_ctx() <= 0) {
+int run_app(easyai::Client & cli, easyai::Plan & plan, const Options & o,
+            const std::set<std::string> & external_names, const std::string & start_page) {
+    // The status line shows ctx % from the start: one GET /props (n_ctx),
+    // zero retries so a down server doesn't stall the start. Resume-with-
+    // meta already restored real numbers — don't overwrite those.
+    if (!o.url.empty() && cli.last_n_ctx() <= 0) {
         cli.http_retries(0);
         std::string pj;
         if (cli.props(pj)) {
             const long long nctx = easyai::args::get_int_or(pj, "n_ctx", -1);
             if (nctx > 0)
-                cli.restore_turn_stats(std::max(0, cli.last_ctx_used()),
-                                       (int) nctx,
-                                       cli.last_predicted_n(),
-                                       cli.last_predicted_ms(),
+                cli.restore_turn_stats(std::max(0, cli.last_ctx_used()), (int) nctx,
+                                       cli.last_predicted_n(), cli.last_predicted_ms(),
                                        cli.last_turn_ms());
         }
         cli.http_retries(o.http_retries);
     }
 
-    easyai::tui::Options topt;
-    topt.model          = o.model;
-    topt.url            = o.url;
-    topt.theme          = o.theme;
-    topt.agent          = "Build";
-    topt.version        = "easyai-cli " EASYAI_CLI_VERSION_STR;
-    topt.show_reasoning = o.show_reasoning;
-    topt.session_path   = o.no_local_session
-                              ? std::string()
-                              : session_file_path(o.session_file).string();
+    easy_code::AppConfig cfg;
+    cfg.url             = o.url;
+    cfg.api_key         = o.api_key;
+    cfg.model           = o.model;
+    cfg.theme           = o.theme;
+    cfg.version         = "easy-code " EASY_CODE_VERSION_STR;
+    cfg.permission_mode = o.permission_mode;
+    cfg.config_path     = o.config_path;
+    cfg.webui_password  = o.webui_password;
+    cfg.start_page      = start_page;
+    cfg.show_reasoning  = o.show_reasoning;
+    cfg.http_retries    = o.http_retries;
+    cfg.external_tools  = external_names;
+    cfg.session_path    = o.no_local_session ? std::string()
+                                             : session_file_path(o.session_file).string();
+    bool has_files = false;
+    for (const auto & t : cli.tools()) {
+        const std::string n = easyai::canonical_tool_name(t.name);
+        if (n == "bash" || n == "fs" || n == "write_file" || n == "edit_file" || n == "evaluate")
+            has_files = true;
+    }
+    if (has_files) {
+        char cwd_buf[PATH_MAX];
+        if (::getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr) cfg.work_dir = cwd_buf;
+    }
 
-    easyai::tui::Hooks hooks;
+    easy_code::AppHooks hooks;
     if (!o.no_local_session) {
         hooks.save_session = [&cli, &o](std::string * err) {
             return save_session(cli, o.session_file, err);
         };
     }
-    hooks.compress = [&cli](std::string * err) {
-        return do_compress_core(cli, err);
-    };
-    hooks.list_models = [&cli]() {
-        std::vector<std::string> ids;
-        std::vector<easyai::RemoteModel> models;
-        if (cli.list_models(models))
-            for (const auto & m : models) ids.push_back(m.id);
-        return ids;
-    };
-    hooks.set_model = [&cli](const std::string & id) { cli.model(id); };
-    // /status in the chat TUI suspends the chat screen and shows the full,
-    // live server-status view (everything the webui Status tab shows).  The
-    // TUI restores its own terminal around this call.
-    hooks.status_screen = [&cli, o]() {
-        easyai::manager::show_status_screen(cli, manager_options(o));
+    hooks.compress = [&cli](std::string * err) { return do_compress_core(cli, err); };
+    hooks.side_client = [&o](const std::string & url, const std::string & key) {
+        return make_side_client(o, url, key);
     };
 
     int saved_err = ::dup(2);
     int devnull   = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
     if (devnull >= 0) ::dup2(devnull, 2);
-    int rc = easyai::tui::run(cli, plan, topt, hooks);
+    int rc = easy_code::run_app(cli, plan, cfg, hooks);
     if (saved_err >= 0) { ::dup2(saved_err, 2); ::close(saved_err); }
     if (devnull >= 0)   ::close(devnull);
     return rc;
 }
 
-// --llm-manager: the /models dashboard in the terminal.  Builds the manager
-// options from the same connection flags the rest of the CLI uses and hands
-// the live Client to the full-screen TUI.
-easyai::manager::Options manager_options(const Options & o) {
-    easyai::manager::Options mopt;
-    mopt.url            = o.url;
-    mopt.model          = o.model;
-    mopt.theme          = o.theme;
-    mopt.version        = "easyai-cli " EASYAI_CLI_VERSION_STR;
-    mopt.webui_password = o.webui_password;
-    return mopt;
-}
-
-int run_manager(easyai::Client & cli, const Options & o) {
-    return easyai::manager::run(cli, manager_options(o));
+bool terminal_capable() {
+    if (::isatty(STDIN_FILENO) == 0 || ::isatty(STDOUT_FILENO) == 0) return false;
+    const char * t = std::getenv("TERM");
+    return !(t && std::strcmp(t, "dumb") == 0);
 }
 
 int run_repl(easyai::Client & cli, easyai::Plan & plan,
              const Options & o, const Style & st) {
     std::fprintf(stderr,
-        "%seasyai-cli-remote%s — interactive.  /exit to quit, /help for commands.\n"
+        "%seasy-code%s — interactive.  /exit to quit, /help for commands.\n"
         "Session auto-saves to %s.easyai_session%s in the current "
         "directory after every turn; pass %s--continue%s next time to "
         "resume.  /compress to recap mid-session.\n"
@@ -2580,7 +2616,7 @@ int main(int argc, char ** argv) {
     //
     // Precedence:
     //   - Operator-set EASYAI_NO_AUTO_LOG in env always wins (so
-    //     `EASYAI_NO_AUTO_LOG=0 easyai-cli ...` still restores the
+    //     `EASYAI_NO_AUTO_LOG=0 easy-code ...` still restores the
     //     legacy library log if the operator explicitly asks).
     //   - Otherwise, if `[cli] auto_log = on` is in the INI, leave the
     //     env var unset so the library opens its log.
@@ -2629,8 +2665,8 @@ int main(int argc, char ** argv) {
     // Pipe / heredoc input — when stdin isn't a TTY and no prompt was
     // given on the command line, read all of stdin as a one-shot
     // prompt.  Lets you do:
-    //   echo "que dia eh hoje" | easyai-cli-remote --url ai.local
-    //   easyai-cli-remote --url ai.local <<EOF
+    //   echo "que dia eh hoje" | easy-code --url ai.local
+    //   easy-code --url ai.local <<EOF
     //   ... long question ...
     //   EOF
     if (o.prompt.empty() && !o.shell_mode && ::isatty(fileno(stdin)) == 0) {
@@ -2658,7 +2694,29 @@ int main(int argc, char ** argv) {
     // both ends and steps aside for every non-interactive mode.
     o.use_tui = !o.plain && !o.quiet && !o.shell_mode
              && o.prompt.empty() && !any_management(o)
-             && easyai::tui::terminal_capable();
+             && terminal_capable();
+
+    // --llm-manager is the application's Models page: needs a terminal.
+    if (o.llm_manager) {
+        if (!terminal_capable()) {
+            std::fprintf(stderr, "%serror:%s --llm-manager needs an interactive terminal "
+                         "(use --status for a printed report)\n", st.red(), st.reset());
+            return 2;
+        }
+        o.use_tui = true;
+    }
+
+    // The application works in the current folder like Claude Code: file,
+    // bash and python tools behind the permission modes (rule 3 of the
+    // easy-code spec). --chat-only, --sandbox, --allow-bash or an explicit
+    // --tools list keep their own meaning. bash / python output is never
+    // mirrored to the terminal the application draws on.
+    if (o.use_tui) {
+        if (!o.chat_only && o.sandbox.empty() && !o.allow_bash && o.tools_enabled.empty())
+            o.allow_bash = true;
+        o.show_bash = false;
+        o.show_python = false;
+    }
 
     // Some diagnostics are purely LOCAL — no network call, so they
     // shouldn't require --url:
@@ -2669,7 +2727,8 @@ int main(int argc, char ** argv) {
         (o.list_tools || o.show_system_prompt)
         && !o.list_models && !o.list_remote_tools && !o.health
         && !o.props && !o.metrics && o.set_preset.empty();
-    if (!only_local_diag && o.url.empty()) {
+    // The application opens its Setup page instead (asks for the server).
+    if (!only_local_diag && o.url.empty() && !o.use_tui) {
         std::fprintf(stderr, "%serror:%s --url (or EASYAI_URL) is required\n",
                      st.red(), st.reset());
         usage(argv[0]);
@@ -2679,7 +2738,7 @@ int main(int argc, char ** argv) {
     // --log-file PATH is the ONLY way to materialise a raw transaction
     // log on disk now.  --verbose stays a pure stderr-verbosity knob;
     // the previous "verbose-implies-auto-/tmp-log" behaviour is gone
-    // because operators kept ending up with a stale `/tmp/easyai-cli-
+    // because operators kept ending up with a stale `/tmp/easy-code-
     // remote-<pid>-<epoch>.log` per session whether they wanted one or
     // not.  --log-file implies --verbose so the file carries CLI-side
     // diagnostics alongside the raw HTTP/SSE bytes (otherwise the log
@@ -2690,7 +2749,7 @@ int main(int argc, char ** argv) {
     std::FILE * log_fp = nullptr;
     if (!o.log_file_path.empty()) {
         log_fp = easyai::cli::open_log_tee(
-            o.log_file_path, "easyai-cli-remote",
+            o.log_file_path, "easy-code",
             argc, argv, &resolved_log_path);
         if (!log_fp) {
             std::fprintf(stderr,
@@ -2698,7 +2757,7 @@ int main(int argc, char ** argv) {
                 st.yellow(), st.reset(), resolved_log_path.c_str());
         } else {
             std::fprintf(stderr,
-                "%s[easyai-cli-remote]%s raw transaction log: %s%s%s\n",
+                "%s[easy-code]%s raw transaction log: %s%s%s\n",
                 st.dim(), st.reset(),
                 st.bold(), resolved_log_path.c_str(), st.reset());
         }
@@ -2717,7 +2776,8 @@ int main(int argc, char ** argv) {
     // reflects what the model will actually see). The chat path / REPL
     // also rely on the catalogue being ready; --list-tools always did.
     easyai::Plan plan;
-    register_tools(cli, plan, o, st);
+    std::set<std::string> external_names;
+    register_tools(cli, plan, o, st, &external_names);
 
     // Prefix the user's system prompt with two small in-binary blocks:
     //
@@ -2935,7 +2995,7 @@ int main(int argc, char ** argv) {
         if (!inj.empty()) o.system_prompt += inj;
     }
 
-    // AVAILABLE TOOLS + VERIFY-BEFORE-YOU-CALL block. easyai-cli's
+    // AVAILABLE TOOLS + VERIFY-BEFORE-YOU-CALL block. easy-code's
     // system prompt is baked once at startup (no per-request rebuild
     // like the server does), and the tool registry doesn't change
     // mid-session, so we append the catalogue once here. The model
@@ -3021,7 +3081,7 @@ int main(int argc, char ** argv) {
         if (load_session(cli, o.session_file, &load_err)) {
             const auto path = session_file_path(o.session_file);
             std::fprintf(stderr,
-                "%s[easyai-cli-remote]%s continued from %s%s%s%s\n",
+                "%s[easy-code]%s continued from %s%s%s%s\n",
                 st.dim(),  st.reset(),
                 st.bold(), path.filename().string().c_str(), st.reset(),
                 o.no_local_session
@@ -3052,7 +3112,7 @@ int main(int argc, char ** argv) {
         // nothing in memory to recap.  Don't error — just warn so
         // the operator notices the wiring is off.
         std::fprintf(stderr,
-            "%s[easyai-cli-remote] warning:%s auto_compress is on "
+            "%s[easy-code] warning:%s auto_compress is on "
             "but auto_continue is off — nothing to compress on a "
             "fresh session.\n", st.yellow(), st.reset());
     }
@@ -3074,12 +3134,12 @@ int main(int argc, char ** argv) {
     if (any_management(o)) {
         rc = run_management(cli, o, st);
     } else if (o.llm_manager) {
-        rc = run_manager(cli, o);
+        rc = run_app(cli, plan, o, external_names, "models");
     } else if (o.shell_mode) {
         rc = run_shell(cli, plan, o, st);
     } else {
         if (!o.prompt.empty())  rc = run_one(cli, plan, o.prompt, o, st);
-        else if (o.use_tui)     rc = run_tui(cli, plan, o);
+        else if (o.use_tui)     rc = run_app(cli, plan, o, external_names, "chat");
         else                    rc = run_repl(cli, plan, o, st);
     }
     g_active_client = nullptr;

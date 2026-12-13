@@ -23,7 +23,7 @@ else()
 endif()
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 
-option(EASYAI_BUILD_SERVICES "Build the easyai service apps (server, cli, mcp-server, local, …)" ON)
+option(EASYAI_BUILD_SERVICES "Build the easyai service apps (server, easy-code, mcp-server, local, …)" ON)
 # Back-compat: the apps directory + this flag were renamed from "examples".
 # Honour a legacy -DEASYAI_BUILD_EXAMPLES=ON/OFF if a caller still passes it.
 if (DEFINED EASYAI_BUILD_EXAMPLES)
@@ -141,7 +141,7 @@ endif()
 # We deliberately do NOT split into libeasyai + libeasyai-cli.  Splitting
 # was a layering convenience that asked downstream agents to pick the
 # right link line per feature.  The product is the library; demos
-# (easyai-cli, easyai-server, easyai-mcp-server) consume the same single
+# (easy-code, easyai-server, easyai-mcp-server) consume the same single
 # library.  Anything pulled in by HTTPS / cpp-httplib is conditional on
 # CMake-time finds (libcurl, OpenSSL), not on linkage choice.
 #
@@ -334,7 +334,7 @@ if (EASYAI_BUILD_SERVICES)
 
     # easyai-local — local-only REPL: loads a GGUF model in-process via
     # easyai::Engine.  No HTTP transport here.  For talking to a remote
-    # OpenAI-compatible endpoint, see easyai-cli below.
+    # OpenAI-compatible endpoint, see easy-code below.
     add_executable(easyai-local services/local.cpp)
     # local.cpp uses std::atomic<int64_t> for the SIGINT debounce
     # timestamp; same 32-bit-ARM caveat as server.cpp — link
@@ -393,13 +393,54 @@ if (EASYAI_BUILD_SERVICES)
         target_compile_definitions(easyai-server PRIVATE EASYAI_BUILD_WEBUI=1)
     endif()
 
-    # easyai-cli — agentic OpenAI-protocol client.  Talks to any
-    # /v1/chat/completions endpoint (our easyai-server, llama-server, etc.).
-    # No local model — pair with easyai-local when you want to run a GGUF
-    # in-process instead.
-    add_executable(easyai-cli services/cli.cpp)
-    target_link_libraries(easyai-cli PRIVATE easyai)
-    target_include_directories(easyai-cli PRIVATE
+    # easy-code — agentic OpenAI-protocol client (formerly easyai-cli).
+    # Talks to any /v1/chat/completions endpoint (our easyai-server,
+    # llama-server, etc.).  Its full-screen application is built on
+    # Graphicx (third_party/Graphicx submodule), linked into this binary
+    # only — never into libeasyai.
+    set(EASYAI_GRAPHICX_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Graphicx)
+    # Every configure brings the submodules to the commits this checkout
+    # pins: `git submodule sync --recursive` (URLs) then
+    # `git submodule update --init --recursive`.  Off with
+    # -DEASYAI_SUBMODULE_UPDATE=OFF (e.g. while hacking inside
+    # third_party/Graphicx).  Skipped outside a git checkout (tarballs).
+    option(EASYAI_SUBMODULE_UPDATE "sync + update --init --recursive the git submodules at configure" ON)
+    find_package(Git QUIET)
+    if (EASYAI_SUBMODULE_UPDATE AND GIT_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/.git)
+        foreach (easyai_sub_cmd "sync;--recursive" "update;--init;--recursive")
+            execute_process(
+                COMMAND ${GIT_EXECUTABLE} submodule ${easyai_sub_cmd}
+                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                RESULT_VARIABLE easyai_sub_rc
+                OUTPUT_VARIABLE easyai_sub_out
+                ERROR_VARIABLE  easyai_sub_out)
+            if (NOT easyai_sub_rc EQUAL 0)
+                message(WARNING "easyai: `git submodule ${easyai_sub_cmd}` failed: ${easyai_sub_out}")
+            endif()
+        endforeach()
+    endif()
+    if (NOT EXISTS ${EASYAI_GRAPHICX_DIR}/src/widgets.cpp)
+        message(FATAL_ERROR "easyai: third_party/Graphicx is missing — run "
+                            "`git submodule update --init third_party/Graphicx`")
+    endif()
+    file(GLOB EASYAI_GRAPHICX_SOURCES ${EASYAI_GRAPHICX_DIR}/src/*.cpp)
+    add_library(easyai-graphicx STATIC ${EASYAI_GRAPHICX_SOURCES})
+    target_include_directories(easyai-graphicx
+        PUBLIC  ${EASYAI_GRAPHICX_DIR}/include
+        PRIVATE ${EASYAI_GRAPHICX_DIR}/src)
+    target_include_directories(easyai-graphicx SYSTEM PRIVATE
+        ${EASYAI_GRAPHICX_DIR}/third_party)
+
+    add_executable(easy-code
+        services/easy_code.cpp
+        services/easy_code_tui.cpp
+        services/easy_code_widgets.cpp
+        services/easy_code_models.cpp)
+    target_compile_definitions(easy-code PRIVATE
+        EASY_CODE_VERSION_STR="${PROJECT_VERSION}")
+    target_link_libraries(easy-code PRIVATE easyai easyai-graphicx)
+    target_include_directories(easy-code PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/services
         ${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp/vendor)
 
     # easyai-library-demo — minimum-viable Session demo (OpenAI-Python-
@@ -491,13 +532,13 @@ if (EASYAI_INSTALL)
 
     # The service binaries are installed too when EASYAI_BUILD_SERVICES
     # is on (default).  This is what makes `cmake --install` give you a
-    # ready-to-run easyai-server / easyai-cli / easyai-local on the PATH
+    # ready-to-run easyai-server / easy-code / easyai-local on the PATH
     # instead of leaving them under build/.  Skip this block when
     # consumers only want the libs.
     if (EASYAI_BUILD_SERVICES)
         set(_easyai_install_bins
             easyai-local
-            easyai-cli
+            easy-code
             easyai-server
             easyai-mcp-server
             easyai-chat

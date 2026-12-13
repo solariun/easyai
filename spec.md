@@ -1036,16 +1036,17 @@ in the model's `<tools>` block on the next turn, but its
 next `Session::set_system` / `refresh_system` runs. Use
 `Session::add_tool` for the safe path.
 
-# easyai-cli Specification
+# easy-code Specification (formerly easyai-cli)
 
 ## Modes
 
 | Mode | Invocation | Description |
 |------|-----------|-------------|
-| One-shot | `easyai-cli --url URL -p PROMPT` | Execute prompt and exit |
-| Interactive REPL | `easyai-cli --url URL` | AI prompt loop with `/` commands |
-| Hybrid AI Shell | `easyai-cli --url URL --shell` | User's shell with `>` AI prefix |
-| Management | `easyai-cli --url URL --list-models` | Server diagnostics |
+| Full-screen app (default on a terminal) | `easy-code` | Graphicx UI: chat, models, settings, help (see "easy-code — Graphicx UI") |
+| One-shot | `easy-code --url URL -p PROMPT` | Execute prompt and exit |
+| Line REPL | `easy-code --plain` | AI prompt loop with `/` commands |
+| Hybrid AI Shell | `easy-code --url URL --shell` | User's shell with `>` AI prefix |
+| Management | `easy-code --url URL --list-models` | Server diagnostics |
 
 ## Signal Handling (Ctrl+C)
 
@@ -2910,3 +2911,195 @@ Three tiers, one per kind of memory:
   a MoE marked too big may run paged.
 - `MAP_POPULATE` at load (above). A model larger than RAM + the slow
   aged-data reads of ai-pro's NVMe make the first load several minutes.
+
+## easy-code — Graphicx UI, renamed from easyai-cli (AUTHORITATIVE — 2026-12-13)
+
+**Plain words.** Gustavo, 2026-12-13: "update easyai client to easy-code and
+also update the ui to use Graphicx. make sure to give it the same power, no
+loose of functionality and the idea is to have something even easier to use
+to everyone, no need to be a developer" … "it MUST work like your code"
+(Claude Code). `easyai-cli` becomes `easy-code`. Its full-screen interface
+is rebuilt on [Graphicx](https://github.com/solariun/Graphicx) (Gustavo's
+C++11 terminal UI toolkit, already used by IRCx and show) and works like
+Claude Code: you type what you want, it reads and changes the files of the
+folder you started it in and runs commands, and it asks before anything
+that changes something. Everything `easyai-cli` did is still there.
+Code: `services/easy_code.cpp` (flags, INI, tools, system prompt, one-shot,
+line REPL, `--shell`, management), `services/easy_code_tui.{hpp,cpp}` (the
+Graphicx application), `services/easy_code_widgets.{hpp,cpp}` (ChatView,
+PromptBox, PermissionDialog, QuestionDialog, PickerDialog),
+`services/easy_code_models.cpp` (Models page). Graphicx:
+`third_party/Graphicx` (git submodule, pinned).
+
+### Rules
+
+1. **Name.** The binary is `easy-code`; `easyai-cli` is removed (no alias).
+   Config file: `$HOME/.easyai/easy-code.ini`, then
+   `/etc/easyai/easy-code.ini`, `--config PATH` pins one; the keys stay in
+   the `[cli]` section with the same names. Template:
+   `resources/easy-code.ini.example`. Every flag of easyai-cli keeps its
+   name and meaning.
+2. **Surfaces.** On a terminal (stdin and stdout TTYs, no `-p`, no pipe, no
+   `--quiet`, no `--shell`, no management flag, no `--plain`) easy-code runs
+   the Graphicx application. Everything else is unchanged from easyai-cli:
+   one-shot, piped stdin, `--plain` line REPL, `--shell`, `--list-*`,
+   `--health`, `--props`, `--metrics`, `--status` (printed), `--set-preset`,
+   `--show-system-prompt`. Those surfaces never ask permission and keep the
+   easyai-cli tool defaults (file tools only with `--sandbox` /
+   `--allow-bash`).
+3. **Work folder (application only).** Without `--sandbox` and without
+   `--allow-bash`, the application works in the current folder like Claude
+   Code: `fs` tools, `bash` and `evaluate` are registered with the current
+   folder as root, gated by rule 4. `--chat-only` (INI `chat_only = on`)
+   keeps the easyai-cli behaviour of no file or shell tools. `--sandbox DIR`
+   still sets the root; `--tools LIST` still restricts the catalogue.
+   Precisely: when none of `--chat-only`, `--sandbox`, `--allow-bash` or
+   `--tools` is given, the application turns `allow_bash` on (fs + bash +
+   evaluate rooted at the current folder). It always turns `show_bash` and
+   `show_python` off: the conversation view draws tool calls itself.
+4. **Permission modes (application only).** `--permission-mode
+   ask|edits|plan|auto` (INI `permission_mode`, default `ask`); Shift+Tab
+   cycles ask → edits → plan → ask while running (`auto` only from the flag,
+   the INI or Settings). A tool call is classed:
+   - *shell*: `bash`, `evaluate`;
+   - *edit*: `write_file`, `append_file`, `edit_file`, and `fs` with action
+     `write`, `append`, `edit` or `ops`;
+   - *external*: every tool loaded from `--external-tools` manifests;
+   - *safe*: everything else (reads, globs, greps, web, plan, memory,
+     datetime, question, `ai-*` peers, tool_lookup).
+
+   | Mode | safe | edit | shell / external |
+   |------|------|------|------------------|
+   | ask | run | ask | ask |
+   | edits | run | run | ask |
+   | plan | run | refused | refused |
+   | auto | run | run | run |
+
+   "Ask" pauses the tool call on the worker thread (condition variable, no
+   polling) and shows a modal dialog with what will happen (the command, the
+   file and a diff of the edit) and three choices: **Yes**; **Yes, and don't
+   ask again** (shell: for *simple* commands starting with the same first
+   word, this session — simple means none of `;` `&` `|` `` ` `` `$` `<` `>`,
+   backslash or newline, so allowing `ls` never allows `ls && rm -rf x`;
+   the label reads "Yes, and don't ask again for simple `X` commands this
+   session"; for `evaluate` it allows all Python this session; edit: switches the mode to `edits`; external: for that tool,
+   this session); **No** (Esc). No → the tool returns `ERROR: the user
+   declined …`, the turn is cancelled and the prompt gets the keys, so the
+   user can say what to do instead. Plan mode refuses with `ERROR: plan
+   mode is on — this session is read-only; describe the plan instead`.
+   Quitting while a dialog is open answers No.
+5. **Screen.** Top: a tab bar (`easy-code`, Chat, Models F3, Settings F2,
+   Help F1 — mouse and keys — and the version, or "not connected"). Middle: the conversation (ChatView). Bottom: the prompt box
+   (multi-line, grows to 8 rows) and a status line (permission mode, model,
+   context %, tokens and speed, work folder). When the line is too narrow
+   the right-hand parts are dropped from the end (folder first, then the
+   stats); the model name stays. Pages: Chat,
+   Models (F3: Status / Local / Recommend / Downloads tabs — everything the
+   old `--llm-manager` did), Settings (F2: a form bound to the `[cli]`
+   keys `url`, `api_key`, `model`, `permission_mode`, `show_reasoning`,
+   `theme`, `auto_continue`, `chat_only`, `temperature`, `max_tokens`; an
+   empty value removes the key; Save rewrites only those keys, atomically,
+   mode 0600, in the INI this run loaded when the user may write it, else
+   `$HOME/.easyai/easy-code.ini`), Help (F1: keys, commands, what the modes
+   mean, in plain words; it is rebuilt when its width changes, and no table
+   cell holds a `|`). Esc goes back to Chat from any page.
+   `--llm-manager` (alias `--model-manager`) opens the Models page; it needs
+   a terminal (otherwise: an error pointing at `--status`).
+6. **Setup.** No server URL (no `--url`, no `EASYAI_URL`, no INI `url`) on a
+   terminal → the application opens a Setup page (server address, API key,
+   model; "Test connection" lists the server's models) instead of exiting
+   with a usage error; Save writes the same file Settings does (rule 5,
+   mode 0600) and starts the chat. Non-terminal surfaces still exit with the
+   usage error.
+7. **Conversation view.** User messages (`>`, on the panel colour),
+   assistant text rendered from markdown (headings, bold, italic, code
+   spans, fenced code blocks, lists, quotes, rules, tables as aligned
+   columns), reasoning as a collapsed "Thinking" line (Ctrl+R shows it),
+   one row per tool call (`● Read(src/a.cpp)`, `● Bash(make)`,
+   `● Update(src/a.cpp)` …) with a `⎿` result line, edits as a red/green
+   diff numbered with the file's real line numbers (taken before the edit
+   runs, in the dialog and in the transcript) and with the code's
+   indentation kept (leading blanks become a hanging indent when a line
+   wraps), the plan as a checklist, errors in red. A running turn shows
+   `✻ <label>… (Ns · N tokens · esc to interrupt)`. History loaded by
+   `--continue` / `--session-file` is replayed, closed by a "Resumed" line.
+   The view follows new text unless the user scrolled up (wheel, PgUp);
+   End or sending follows again.
+8. **Prompt keys.** Enter sends; Shift+Enter, Alt+Enter, Ctrl+J or a line
+   ending in `\` adds a new line; a bracketed paste is inserted as text
+   (newlines included, never sent by itself). Up/Down: history (or move
+   between lines). `/` at the start opens command completion, `@` file
+   completion (Tab / Enter accepts). Esc interrupts a running turn (one
+   press). Ctrl+C clears the prompt, twice quits; Ctrl+D on an empty prompt
+   quits. Shift+Tab cycles the permission mode. Ctrl+R / Ctrl+O expand
+   thinking / tool output. Ctrl+P opens the command picker. Ctrl+L redraws.
+   A prompt sent while a turn runs is queued and sent after it.
+9. **Prompt prefixes.** `!command` runs the command in `$SHELL` in the work
+   folder (no permission asked: the user typed it), shows its output, and
+   attaches command + output (capped at 16 KiB) to the next message sent.
+   `#text` appends `- text` to `AGENTS.md` in the work folder (created if
+   missing) — the project instructions easy-code loads at start.
+10. **Commands.** `/help`, `/clear` and `/new` (new conversation: history +
+    plan), `/reset` (same), `/compact` and `/compress` (recap), `/plan`
+    (`/todos`), `/tools`, `/model` and `/models` (pick the served model),
+    `/manager` (Models page), `/status` (Models page, Status tab),
+    `/settings` (`/config`), `/theme`, `/permissions` (mode + "don't ask
+    again" rules, clear them), `/mode MODE`, `/init` (asks the model to
+    write `AGENTS.md` for this folder), `/memory` (open `AGENTS.md` in
+    `$EDITOR`), `/editor` (edit the prompt in `$EDITOR`), `/export [FILE]`
+    (transcript as markdown), `/exit`, `/quit`.
+11. **Event-driven loop.** The application waits in `poll()` on stdin and a
+    wake pipe; the worker thread (the model turn) writes one byte to the
+    pipe after each change. A timeout is used only while something moves
+    (spinner while a turn runs, notices, the Models page refresh); idle =
+    no wake-ups. Ctrl+C reaches the application as a key (ISIG off while it
+    runs). Resize: SIGWINCH interrupts `poll()`.
+12. **Themes.** `opencode` (default, dark) and `opencode-light`, then every
+    Graphicx theme (`amber`, `orange`, `lime`, `green`, `cyan`, `vfd`,
+    `blue`, `violet`, `rose`, `mono`, `light`). `--theme` / INI `theme` /
+    `/theme`.
+13. **Library boundary.** Graphicx is linked only into `easy-code`, never
+    into `libeasyai`. The library keeps the question-tool bridge
+    (`easyai::tui::set_question_asker`), `easyai::manager::print_status`,
+    `easyai::manager::status_panels` (the status data as titled rows) and
+    `easyai::manager::login_required` (the `/models` gate; the password
+    goes through `Client::models_login`). The hand-rolled
+    terminal UIs (`src/tui.cpp`, the interactive part of
+    `src/model_manager.cpp`) are removed.
+14. **New INI keys.** `[cli] chat_only` (bool) and `[cli] permission_mode`
+    (`ask|edits|plan|auto`). An unknown mode from the flag or the INI
+    prints a warning and uses `ask`. The INI file is `easy-code.ini`
+    (`$HOME/.easyai/` first, then `/etc/easyai/`; or `--config`).
+15. **README screenshots.** `resources/screenshots/easy-code-*.png` are
+    real 80×80 terminal frames (tmux `capture-pane -e`, rendered to PNG,
+    256-colour palette) of the application against a scripted server; the
+    README section "easy-code — your AI helper in the terminal" explains
+    use step by step with them.
+
+### Decisions
+
+- **Ask by default, in the application only.** Claude Code's working model
+  is "do the work here, ask before changing anything"; that is what makes
+  it safe to give to someone who is not a developer. Scripts (one-shot,
+  pipes, `--shell`) keep exactly the easyai-cli behaviour, so nothing that
+  runs unattended starts blocking on a question.
+- **Custom widgets where Graphicx has none.** Graphicx's `TextInput` is one
+  line and `TextView` is append-only; a chat needs a multi-line prompt and
+  messages that change while they stream (tool rows going from running to
+  done). ChatView (cached `wrapRich` lines per message, keyed by revision
+  and width) and PromptBox are Graphicx `Widget`s drawn with Graphicx's
+  Painter and RichText; everything else is stock Graphicx (App, layouts,
+  Toolbar, Actions, Form, Table, Tabs, KeyValue, ProgressBar, dialogs).
+- **Own input reading.** easy-code reads stdin itself and hands the bytes to
+  `gfx::terminal::parseEvent`, so it can take bracketed paste, Shift+Enter
+  (CSI u), Alt+Enter and Ctrl+J before Graphicx (which ignores paste and
+  reports Enter for all of them).
+- **Submodule, not a copy.** Same as IRCx: `third_party/Graphicx` pinned to
+  a commit. Every CMake configure runs `git submodule sync --recursive`
+  and `git submodule update --init --recursive` (Gustavo, 2026-12-13: "on
+  the make also add git submodule sync and update --init --recursive");
+  `-DEASYAI_SUBMODULE_UPDATE=OFF` skips it, and it is skipped outside a git
+  checkout. A failed git command is a warning; CMake still stops with
+  "git submodule update --init" when Graphicx is missing.
+- **`[cli]` section kept.** Only the file name changes; the keys and their
+  meaning do not, so an existing file only has to be renamed.
