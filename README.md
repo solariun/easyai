@@ -217,6 +217,13 @@ A running log of user-facing changes. Latest first — keep this list
 current as features land so anyone returning to the repo (or
 landing on it for the first time) sees what shipped recently.
 
+### 2026-12-19 — llama.cpp pin moved: Qwen4 loads
+
+Qwen4 GGUFs (architecture `qwen4exp`) stopped at `unknown pre-tokenizer type:
+'qwen4'` because the installer pinned llama.cpp at 2026-10-15. The pin is now
+`6e57182` (2026-12-19), which knows the `qwen4` tokenizer and the newer
+`qwen4exp` tensors; whisper.cpp stays pinned. `--upgrade` picks it up.
+
 ### 2026-12-13 — `easyai-cli` is now `easy-code`, rebuilt on Graphicx
 
 The terminal client is renamed **`easy-code`** and rebuilt as a full-screen

@@ -1860,9 +1860,9 @@ void Engine::Impl::plan_memory(bool force_paged) {
                     auto mp = common_model_params_to_llama(params);
                     auto cp = common_context_params_to_llama(params);
                     std::vector<ggml_backend_dev_t> devs;
-                    uint32_t hp_ngl = 0, hp_nct = 0, hp_nex = 0;
-                    auto dmd = common_get_device_memory_data(params.model.path.c_str(), &mp, &cp, devs,
-                                                             hp_ngl, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
+                    uint32_t hp_ngl = 0, hp_ngl_skip = 0, hp_nct = 0, hp_nex = 0;
+                    auto dmd = common_get_device_memory_data(params.model.get_paths(), &mp, &cp, devs,
+                                                             hp_ngl, hp_ngl_skip, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
                     if (dmd.size() >= 2) {
                         const std::uint64_t need = dmd[0].model + dmd[0].context + dmd[0].compute;
                         const std::uint64_t avail = dmd[0].free > 0 ? (std::uint64_t) dmd[0].free : gpu_free;

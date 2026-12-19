@@ -1467,8 +1467,9 @@ flowchart LR
    in the arena the template produced, so `Engine::reasoning_format` keeps
    acting through `common_chat_templates_inputs::reasoning_format` at render
    time only.
-5. The installer defaults `llama_ref` to `fd55cb98fe29d3df0054d3f3e6e6f15958ea72ab`
-   (2026-10-15) and `whisper_ref` to `0c7be696371069e0baa2515ed7aa08d5a5473aa6`
+5. The installer defaults `llama_ref` to `6e57182938fdf4a0a201d12efadef3534b8bed4d`
+   (2026-12-19; was `fd55cb98…`, 2026-10-15 — see "2026-12-19 pin bump"
+   below) and `whisper_ref` to `0c7be696371069e0baa2515ed7aa08d5a5473aa6`
    (2026-10-12). `--llama-ref <sha|tag|latest>` / `--whisper-ref …` override;
    `latest` means floating upstream main. A port to a newer llama.cpp
    updates both the code and these two defaults in the same commit.
@@ -1507,6 +1508,28 @@ cannot tell a special token typed by the user from one emitted by the
 model; the old string API had the same limit. Using the new
 `common_chat_session` (tokenised input, prefill echo) is a larger change
 left for a later port.
+
+**2026-12-19 pin bump (Qwen4).** Gustavo, 2026-12-19: Qwen4-35B-A3B
+(`general.architecture = qwen4exp`, split GGUF) failed on ai-pro with
+`unknown pre-tokenizer type: 'qwen4'`. The `fd55cb98` pin knows the
+`qwen4exp` architecture but not the `qwen4` pre-tokenizer, which upstream
+added later (Qwen 3.5 pre-tokenizer with `ignore_merges = true`); upstream's
+`qwen4exp` loader also grew new tensors (dense FFN, fused QKV gate,
+`*_INJECT`, `SSM_BETA_ALPHA_CAT`), so a tokenizer-only patch would not be
+enough. `llama_ref` moves to `6e57182` (upstream master 2026-12-19);
+`whisper_ref` stays (it builds against the new ggml). One API change:
+`common_get_device_memory_data()` takes the model's path list
+(`params.model.get_paths()`, all split files) and a new `hp_ngl_skip`
+output, used in `Engine::Impl::plan_memory`.
+
+*Proof (Linux, CPU).* Full build 238/238 against `6e57182` + whisper.cpp
+`0c7be69`, no errors; ctest 9/9. A toy GGUF (llama arch, random weights,
+the upstream Qwen 3.5 vocabulary tagged `tokenizer.ggml.pre = qwen4`):
+the old build fails with the same `unknown pre-tokenizer type: 'qwen4'`
+as ai-pro; the new build loads it (`/health` `model_loaded: true`),
+answers `/v1/chat/completions` (stream and non-stream) and generates
+with `easyai-local -p`. The real 35B model was not available here; first
+real load is the next `--upgrade` on ai-pro.
 
 ## Installer self-upgrade (AUTHORITATIVE — 2026-10-21)
 

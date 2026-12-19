@@ -233,7 +233,7 @@ easyai_ref=""                                 # empty = main; pass --ref <sha|ta
 # changes the common/chat API without notice; a floating main broke the
 # Linux build on 2026-10-15. --llama-ref latest / --whisper-ref latest track
 # upstream main instead (your build, your risk).
-llama_ref="fd55cb98fe29d3df0054d3f3e6e6f15958ea72ab"      # 2026-10-15; --llama-ref <sha|tag|latest>
+llama_ref="6e57182938fdf4a0a201d12efadef3534b8bed4d"      # 2026-12-19; --llama-ref <sha|tag|latest>
 whisper_ref="0c7be696371069e0baa2515ed7aa08d5a5473aa6"    # 2026-10-12; --whisper-ref <sha|tag|latest>
 
 install_prefix="/usr"
