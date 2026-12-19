@@ -54,6 +54,45 @@ namespace easyai {
 // ===========================================================================
 namespace {
 
+// llama_process(DECODE) return codes (llama-context.cpp decode()).
+constexpr int32_t kDecodeNoKvSlot     =  1;
+constexpr int32_t kDecodeAborted      =  2;
+constexpr int32_t kDecodeInvalidInput = -1;
+constexpr int32_t kDecodeAllocFailed  = -2;
+constexpr int32_t kDecodeComputeFail  = -3;
+
+// Operator-facing text for a failed decode: what failed, the raw code, and
+// the likely fix. Surfaced through last_error() to the server banner.
+std::string describe_decode_failure(const char * where, int32_t rc) {
+    std::string why;
+    switch (rc) {
+        case kDecodeNoKvSlot:
+            why = "no free KV-cache slot — the context is full; start a new chat "
+                  "or raise [ENGINE] context";
+            break;
+        case kDecodeAborted:
+            why = "aborted";
+            break;
+        case kDecodeInvalidInput:
+            why = "invalid batch";
+            break;
+        case kDecodeAllocFailed:
+            why = "compute buffer allocation failed — out of GPU memory; lower "
+                  "[ENGINE] context or use memory_mode = paged/cpu";
+            break;
+        case kDecodeComputeFail:
+            why = "GPU/backend compute failed — usually out of GPU memory or an "
+                  "op the backend does not support for this model; lower "
+                  "[ENGINE] context, or try memory_mode = cpu to isolate";
+            break;
+        default:
+            why = "unknown error";
+            break;
+    }
+    return std::string("model evaluation failed ") + where + " (code "
+         + std::to_string(rc) + "): " + why;
+}
+
 // Walk a JSON object starting at `s[i]` (which must be '{'), respecting
 // strings.  Returns the index ONE PAST the matching '}', or npos on failure.
 size_t walk_balanced_braces(const std::string & s, size_t i) {
@@ -1098,8 +1137,9 @@ struct Engine::Impl {
             // pos_max+1 (== n_past_inout here) with logits on the last
             // token only — same contract the old llama_batch_get_one had.
             common_batch b = common_batch_get_one(ctx(), toks.data() + i, n);
-            if (llama_process(ctx(), LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
-                last_error = "llama_process failed while feeding prompt";
+            const int32_t rc = llama_process(ctx(), LLAMA_PROCESS_TYPE_DECODE, b.get());
+            if (rc != 0) {
+                last_error = describe_decode_failure("while feeding the prompt", rc);
                 return false;
             }
             // For MTP: feed the same batch to the speculative pipeline so
@@ -1252,8 +1292,9 @@ struct Engine::Impl {
             }
 
             // --- 3. Decode on target + feed spec pipeline ----------------
-            if (llama_process(ctx(), LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
-                last_error = "llama_process failed during speculative generation";
+            const int32_t rc = llama_process(ctx(), LLAMA_PROCESS_TYPE_DECODE, b.get());
+            if (rc != 0) {
+                last_error = describe_decode_failure("during speculative generation", rc);
                 break;
             }
             if (!common_speculative_process(spec.get(), b)) {
@@ -1376,8 +1417,9 @@ struct Engine::Impl {
             }
 
             common_batch b = common_batch_get_one(ctx(), &id, 1);
-            if (llama_process(ctx(), LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
-                last_error = "llama_process failed during generation";
+            const int32_t rc = llama_process(ctx(), LLAMA_PROCESS_TYPE_DECODE, b.get());
+            if (rc != 0) {
+                last_error = describe_decode_failure("during generation", rc);
                 break;
             }
             ++n_past_inout;
@@ -2434,8 +2476,9 @@ std::string Engine::generate() {
         for (size_t i = 0; i < tail.size(); i += n_batch) {
             int n = std::min<int>(n_batch, tail.size() - i);
             common_batch b = common_batch_get_one(p_->ctx(), tail.data() + i, n);
-            if (llama_process(p_->ctx(), LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
-                p_->last_error = "llama_process failed feeding prompt";
+            const int32_t rc = llama_process(p_->ctx(), LLAMA_PROCESS_TYPE_DECODE, b.get());
+            if (rc != 0) {
+                p_->last_error = describe_decode_failure("while feeding the prompt", rc);
                 return {};
             }
             // Speculative decoding: the draft side (MTP's ctx_dft, the

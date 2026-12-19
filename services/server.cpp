@@ -3040,35 +3040,53 @@ static void handle_chat_stream(ServerCtx & ctx,
                         && content_bytes_emitted < kPostToolFloor))
                 && looks_like_announce(content_text_emitted);
             if (engine_zero_work && content_bytes_emitted == 0 && tool_calls.empty()) {
-                std::fprintf(stderr,
-                    "[easyai-server] WARN zero-work turn (prompt_n=%d, "
-                    "predicted_n=%d, finish_reason=%s, last_is_tool=%s).  "
-                    "The engine produced nothing — likely the chat template "
-                    "rendered an empty prompt (malformed assistant turn in "
-                    "history?) or the model emitted EOG on the first sample. "
-                    "Marking finish_reason=\"error\" so the client doesn't "
-                    "retry against an input that can't recover.\n",
-                    prompt_n, predicted_n, finish_reason.c_str(),
-                    req_state->last_is_tool ? "yes" : "no");
-                easyai::log::mark_problem(
-                    "Server: zero-work turn (prompt_n=%d predicted_n=%d "
-                    "last_is_tool=%s) — finish_reason set to \"error\"",
-                    prompt_n, predicted_n,
-                    req_state->last_is_tool ? "yes" : "no");
-                finish_reason = "error";
-                // Emit a brief synthetic content delta so the client
-                // bubble isn't empty. Distinguishable from a normal
-                // empty reply by finish_reason="error".
-                ordered_json synth;
-                synth["choices"] = json::array({{
-                    {"index", 0},
-                    {"delta", {{"content",
-                        "[engine produced no output — the request likely "
-                        "hit a malformed assistant turn in history. Start a "
-                        "new chat or rephrase.]"}}},
-                    {"finish_reason", nullptr},
-                }});
-                emit_data(safe_dump(synth));
+                // A real engine failure (decode/compute error, context
+                // overflow) leaves last_error set; show that instead of
+                // guessing at a malformed history.
+                const std::string engine_error = ctx.engine.last_error();
+                if (!engine_error.empty()) {
+                    easyai::log::error("[easyai-server] engine error: %s\n",
+                                       engine_error.c_str());
+                    finish_reason = "error";
+                    ordered_json synth;
+                    synth["choices"] = json::array({{
+                        {"index", 0},
+                        {"delta", {{"content",
+                            "[engine error: " + engine_error + "]"}}},
+                        {"finish_reason", nullptr},
+                    }});
+                    emit_data(safe_dump(synth));
+                } else {
+                    std::fprintf(stderr,
+                        "[easyai-server] WARN zero-work turn (prompt_n=%d, "
+                        "predicted_n=%d, finish_reason=%s, last_is_tool=%s).  "
+                        "The engine produced nothing — likely the chat template "
+                        "rendered an empty prompt (malformed assistant turn in "
+                        "history?) or the model emitted EOG on the first sample. "
+                        "Marking finish_reason=\"error\" so the client doesn't "
+                        "retry against an input that can't recover.\n",
+                        prompt_n, predicted_n, finish_reason.c_str(),
+                        req_state->last_is_tool ? "yes" : "no");
+                    easyai::log::mark_problem(
+                        "Server: zero-work turn (prompt_n=%d predicted_n=%d "
+                        "last_is_tool=%s) — finish_reason set to \"error\"",
+                        prompt_n, predicted_n,
+                        req_state->last_is_tool ? "yes" : "no");
+                    finish_reason = "error";
+                    // Emit a brief synthetic content delta so the client
+                    // bubble isn't empty. Distinguishable from a normal
+                    // empty reply by finish_reason="error".
+                    ordered_json synth;
+                    synth["choices"] = json::array({{
+                        {"index", 0},
+                        {"delta", {{"content",
+                            "[engine produced no output — the request likely "
+                            "hit a malformed assistant turn in history. Start a "
+                            "new chat or rephrase.]"}}},
+                        {"finish_reason", nullptr},
+                    }});
+                    emit_data(safe_dump(synth));
+                }
             }
             if (incomplete) {
                 std::fprintf(stderr,

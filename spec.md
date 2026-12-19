@@ -1559,6 +1559,34 @@ answers `/v1/chat/completions` (stream and non-stream) and generates
 with `easyai-local -p`. The real 35B model was not available here; first
 real load is the next `--upgrade` on ai-pro.
 
+**2026-12-19 engine error banner.** Gustavo, 2026-12-19: Qwen4 on ai-pro
+(`--latest`, `context = 524288`) answered every turn with
+"[engine produced no output — the request likely hit a malformed
+assistant turn in history…]" while the journal showed
+`graph_compute … failed with error -1`. The engine had recorded the decode
+failure in `last_error()`; the server's zero-work path never read it.
+Rules:
+1. Every `llama_process(DECODE)` failure in `src/engine.cpp` sets
+   `last_error` via `describe_decode_failure(where, rc)`: where it failed,
+   the raw code, and the likely fix. Codes (llama-context `decode()`):
+   `1` no KV slot (context full), `2` aborted, `-1` invalid batch, `-2`
+   compute-buffer allocation failed (out of GPU memory), `-3` backend
+   compute failed (out of GPU memory or an op the backend lacks).
+2. Server zero-work turn (`predicted_n == 0`, nothing emitted): if
+   `engine.last_error()` is set, log `[easyai-server] engine error: …`
+   and stream `[engine error: …]` with `finish_reason = "error"`. The
+   "malformed assistant turn" banner is kept only when `last_error` is
+   empty (the model really ended the turn on its first sample).
+3. This also covers a prompt larger than the context: it used to end as a
+   silent empty `stop`; it now shows `prompt overflows context window
+   (cached N + new M tokens > n_ctx C)`.
+
+*Proof (Linux, CPU, pin `6e57182`).* Clean build; ctest 9/9.
+`easyai-server -m toy-qwen4.gguf --ctx 512`, streamed chat "hello":
+the reply is `[engine error: prompt overflows context window (cached 0 +
+new 1665 tokens > n_ctx 512)]` and the journal line matches. The GPU
+codes (`-2`/`-3`) were not reproduced here (no GPU).
+
 ## Installer self-upgrade (AUTHORITATIVE — 2026-10-21)
 
 **Plain words.** `install_easyai_server.sh --upgrade` pulls the easyai
