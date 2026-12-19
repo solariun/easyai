@@ -146,4 +146,38 @@ name="ci_clone_llama.sh reads that pin"; check test "$(sed -n 's/^llama_ref="\([
 name="ci_clone_llama.sh parses";       check bash -n "$ci_clone"
 name="no unpinned llama.cpp clone in CI"; check test "$(grep -hE 'git clone .*llama\.cpp' "$wf"/*.yml | wc -l)" = 0
 name="every CI job uses the pinned clone"; check test "$(grep -h 'bash scripts/ci_clone_llama.sh ../llama.cpp' "$wf"/*.yml | wc -l)" = 6
+
+# ---- --latest (2026-12-19): newest llama.cpp / whisper.cpp / submodules ----
+# The real fetch_repo on temp repos: a pinned (detached) checkout moves to
+# the upstream tip and back, submodules follow their remote with --latest
+# and return to the recorded commit without it.
+name="--latest sets both refs";       check grep -q '^    llama_ref="latest"$' "$script"
+name="--latest implies --upgrade";    check grep -q -- '--latest)           do_latest=1; do_upgrade=1; shift ;;' "$script"
+name="cmake gets EASYAI_SUBMODULE_UPDATE"; check grep -q -- '-DEASYAI_SUBMODULE_UPDATE=$(\[\[ $do_latest -eq 1 \]\] && echo OFF || echo ON)' "$script"
+name="build failure names --latest";  check grep -q 'cmake --build build -j "$jobs" || die "build failed$latest_hint"' "$script"
+lt="$tmpd/latest"; mkdir -p "$lt"
+(
+    cd "$lt" || exit 1
+    export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=protocol.file.allow GIT_CONFIG_VALUE_0=always
+    q() { "$@" >/dev/null 2>&1; }
+    q git init -b master up; git -C up commit -q --allow-empty -m l1; l1=$(git -C up rev-parse HEAD)
+    q git clone up pinned; git -C pinned checkout -q --detach "$l1"
+    git -C up commit -q --allow-empty -m l2; l2=$(git -C up rev-parse HEAD)
+    q git init -b main sub; git -C sub commit -q --allow-empty -m s1; s1=$(git -C sub rev-parse HEAD)
+    q git init -b main eup; ( cd eup && q git submodule add "$lt/sub" third/sub && git commit -q -m e1 )
+    q git clone --recurse-submodules eup easyai
+    git -C sub commit -q --allow-empty -m s2; s2=$(git -C sub rev-parse HEAD)
+    { echo 'log(){ :; }; warn(){ :; }; die(){ exit 1; }'
+      awk '/^fetch_repo\(\) \{/{p=1} p{print} p&&/^}/{exit}' "$script"; } > fn.sh
+    run() { ( source ./fn.sh; do_upgrade=1; do_latest=$1; easyai_dir="$lt/easyai"; fetch_repo "$2" "$3" "$4" ) >/dev/null 2>&1; }
+    run 1 "$lt/pinned" x latest;      echo "pinned->latest $([[ $(git -C pinned rev-parse HEAD) == "$l2" ]] && echo 1)"
+    run 0 "$lt/pinned" x "$l1";       echo "latest->pin $([[ $(git -C pinned rev-parse HEAD) == "$l1" ]] && echo 1)"
+    run 1 "$lt/easyai" x "";          echo "sub->remote $([[ $(git -C easyai/third/sub rev-parse HEAD) == "$s2" ]] && echo 1)"
+    run 0 "$lt/easyai" x "";          echo "sub->recorded $([[ $(git -C easyai/third/sub rev-parse HEAD) == "$s1" ]] && echo 1)"
+    run 1 "$lt/fresh" "$lt/up" latest; echo "clone+latest $([[ $(git -C fresh rev-parse HEAD) == "$l2" ]] && echo 1)"
+) > "$lt/out" 2>&1
+for c in pinned-\>latest latest-\>pin sub-\>remote sub-\>recorded clone+latest; do
+    name="fetch_repo $c"; check grep -q "^$c 1$" "$lt/out"
+done
 exit $fail

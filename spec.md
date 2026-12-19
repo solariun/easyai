@@ -1509,6 +1509,34 @@ model; the old string API had the same limit. Using the new
 `common_chat_session` (tokenised input, prefill echo) is a larger change
 left for a later port.
 
+**2026-12-19 `--latest`.** Gustavo, 2026-12-19: "add a code to make upgrade
+that update the submodule or the llama.cpp for always the latest". Rules:
+1. `--latest` is opt-in and implies `--upgrade`; the default stays pinned.
+   It sets `llama_ref` and `whisper_ref` to `latest` (winning over
+   `--llama-ref` / `--whisper-ref`) and runs
+   `git submodule update --init --recursive --remote` in the easyai
+   checkout after the normal submodule update, so Graphicx follows the tip
+   of its remote branch.
+2. `latest` (from `--latest` or `--llama-ref latest` / `--whisper-ref
+   latest`) checks out the tip of the remote's default branch, detached
+   (`git remote set-head origin --auto`, then `checkout --detach
+   origin/HEAD`'s branch). Before, `latest` meant an empty ref and a
+   `git pull`, which cannot move a pinned (detached) checkout: the pull
+   failed, only a warning was printed, and the old pin was built.
+3. The installer always passes `-DEASYAI_SUBMODULE_UPDATE`: `OFF` with
+   `--latest` (the configure step would otherwise put the recorded
+   submodule commits back), `ON` without (the option is cached).
+4. A configure or build failure stops with a message; with `--latest` it
+   says upstream changed something easyai does not handle yet and that
+   `--upgrade` without `--latest` goes back to the tested pins.
+5. Going back is automatic: a run without `--latest` checks out the pinned
+   refs and the recorded submodule commits again. A plain `git pull` of
+   easyai works while a submodule sits at a newer commit (tested).
+
+*Proof.* `tests/test_installer.sh` runs the real `fetch_repo` on temp
+repos: pinned → latest tip, latest → pin, submodule → remote tip with
+`--latest`, back to the recorded commit without it, fresh clone + latest.
+
 **2026-12-19 pin bump (Qwen4).** Gustavo, 2026-12-19: Qwen4-35B-A3B
 (`general.architecture = qwen4exp`, split GGUF) failed on ai-pro with
 `unknown pre-tokenizer type: 'qwen4'`. The `fd55cb98` pin knows the

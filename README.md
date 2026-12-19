@@ -224,6 +224,12 @@ Qwen4 GGUFs (architecture `qwen4exp`) stopped at `unknown pre-tokenizer type:
 `6e57182` (2026-12-19), which knows the `qwen4` tokenizer and the newer
 `qwen4exp` tensors; whisper.cpp stays pinned. `--upgrade` picks it up.
 
+New: `install_easyai_server.sh --latest` upgrades with the **newest**
+llama.cpp, whisper.cpp and Graphicx instead of the tested pins (the default
+stays pinned). If upstream broke something, the build stops and says so; a
+plain `--upgrade` goes back to the pins. `--llama-ref latest` now really
+moves a pinned checkout (it used to stay on the old pin).
+
 ### 2026-12-13 — `easyai-cli` is now `easy-code`, rebuilt on Graphicx
 
 The terminal client is renamed **`easy-code`** and rebuilt as a full-screen
