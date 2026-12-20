@@ -121,7 +121,18 @@ struct Options {
     // so the full "Be visual" rules in the static prompt are not forgotten
     // behind the datetime / knowledge / citation blocks.
     bool visual_ui = false;
+
+    // The date/time block states the DATE only and says the exact time
+    // rides at the end of the user's latest message (see time_note()). A
+    // to-the-second timestamp in the system message changed every request
+    // and invalidated the prompt cache from that point on (2026-12-19).
+    // The server sets it; local / cli keep the full timestamp.
+    bool time_in_message = false;
 };
+
+// "[current time: 2026-12-19 20:35 -0300 (-03)]" — the line the server
+// appends to the newest user message when time_in_message is set.
+std::string time_note();
 
 // Build the AUTHORITATIVE preamble. Returns a string that should
 // be appended verbatim to the system message — already prefixed

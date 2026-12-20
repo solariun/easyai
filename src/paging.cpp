@@ -47,6 +47,20 @@ bool is_expert_tensor(const std::string & name) {
     return std::regex_search(name, re);
 }
 
+std::string copy_source_name(const std::string & cn) {
+    if (cn.find('#') == std::string::npos) return {};
+    std::string best;
+    std::size_t start = 0;
+    while (start <= cn.size()) {
+        std::size_t end = cn.find('#', start);
+        if (end == std::string::npos) end = cn.size();
+        const std::string seg = cn.substr(start, end - start);
+        if (seg.find('.') != std::string::npos) best = seg;
+        start = end + 1;
+    }
+    return best;
+}
+
 int layer_of_tensor(const std::string & name) {
     if (name.compare(0, 4, "blk.") != 0) return -1;
     std::size_t i = 4;
@@ -217,6 +231,21 @@ MemoryPlan plan_memory(const PlanInput & in) {
     const std::uint64_t reserve = on_ram ? memory_reserve(total)
                                          : std::max<std::uint64_t>(512 * MiB, total / 32);
     p.weight_budget = total > reserve ? total - reserve : 0;
+    // Unified memory: the iGPU can only map what the driver's GPU heap
+    // allows (AMD: the GTT, ttm.pages_limit), which may be far below RAM.
+    // The device reports that heap as gpu_total; the weights, the KV cache
+    // and the compute buffers all live in it, so it caps the budget too.
+    // (ai-pro 2026-12-19: GTT 29 GiB, RAM 91 GiB — a 35.9 GiB model was
+    // sent to the GPU and every decode failed with compute status -1.)
+    bool heap_capped = false;
+    if (on_ram && in.gpu_total > 0) {
+        const std::uint64_t heap_reserve = std::max<std::uint64_t>(512 * MiB, in.gpu_total / 32);
+        const std::uint64_t heap_budget  = in.gpu_total > heap_reserve ? in.gpu_total - heap_reserve : 0;
+        if (heap_budget < p.weight_budget) {
+            p.weight_budget = heap_budget;
+            heap_capped     = true;
+        }
+    }
 
     if (in.requested == MemoryMode::Gpu) {
         p.mode = MemoryMode::Gpu;
@@ -234,7 +263,8 @@ MemoryPlan plan_memory(const PlanInput & in) {
                                 : "auto: memory size unknown — full GPU";
         return p;
     }
-    const char * where = on_ram ? (in.gpu_total == 0 ? "RAM" : "unified RAM") : "VRAM";
+    const char * where = heap_capped ? "the iGPU heap (GTT)"
+                       : on_ram ? (in.gpu_total == 0 ? "RAM" : "unified RAM") : "VRAM";
     if (in.model.tensor_bytes <= p.weight_budget) {
         p.mode = MemoryMode::Gpu;
         p.reason = "auto: weights " + gib(in.model.tensor_bytes) + " fit in " +
@@ -676,13 +706,12 @@ int ExpertPager::attach(llama_context * ctx, int n_ubatch) {
         if (!node || node->op != GGML_OP_MUL_MAT_ID) continue;
         const ggml_tensor * w = node->src[0];
         // Once scheduled, a weight the GPU reads for a large ubatch is
-        // replaced by its device copy "<backend>#<name>#<n>"; the host tensor
-        // is still a leaf of the graph under its own name.
+        // replaced by its device copy ("<backend>#<name>#<n>", or
+        // "s<split>#<backend>#<name>" since pin 6e57182); the host tensor is
+        // still a leaf of the graph under its own name.
         if (w && (!w->buffer || !ggml_backend_buffer_is_host(w->buffer))) {
-            const std::string cn = w->name;
-            const std::size_t a = cn.find('#'), b = cn.rfind('#');
-            if (a != std::string::npos && b != std::string::npos && b > a + 1) {
-                const std::string orig = cn.substr(a + 1, b - a - 1);
+            const std::string orig = copy_source_name(w->name);
+            if (!orig.empty()) {
                 if (const ggml_tensor * h = ggml_graph_get_tensor(gf, orig.c_str())) w = h;
             }
         }

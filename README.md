@@ -217,6 +217,99 @@ A running log of user-facing changes. Latest first — keep this list
 current as features land so anyone returning to the repo (or
 landing on it for the first time) sees what shipped recently.
 
+### 2026-12-19 — No more crash on a normal request after a streamed one
+
+A non-streaming request (for example one with client-supplied tools) that
+came after a streamed chat could crash the server: the stream's callbacks
+stayed attached to the engine. They are now removed when the stream ends
+and before every request. Details: spec.md "Engine callbacks end with the
+request".
+
+### 2026-12-19 — Gemma 4: clean replies, separate thinking, tool calls work
+
+Gemma 4 replies used to arrive with template markup in the text
+(`<|turn>model`, `<|channel>thought…`), the thinking was not split out
+and tool calls never ran. The chat parser now sees Gemma's special tokens
+as tokens: the reply is clean, the thinking streams as reasoning, and both
+the built-in and client-supplied tools are called. Details: spec.md
+"Special tokens reach the chat parser with their ids".
+
+### 2026-12-19 — Prompt cache: follow-up turns start in seconds
+
+Each request used to clear the KV cache and re-read the whole conversation;
+on Qwen3.8 that was ~26 s before the first word on every turn (the "4
+tok/s"). The server now keeps the cache and reads only what is new, with
+recurrent-state checkpoints for hybrid models (Qwen4, Qwen3.8). Measured
+first word on follow-up turns: Qwen3.8 25.8 s → ~4.5 s, Qwen4 12.8 s → ~2 s,
+Gemma 4 8.8 s → ~1.5 s. The system prompt now carries the date only; the
+exact time is a `[current time: …]` line on the newest user message.
+Details: spec.md "Prompt cache across requests".
+
+### 2026-12-19 — /models Run applies the new model's profile; paged read-ahead back
+
+Running another model from /models now re-reads its `[MODEL_*]` profile, as
+a restart does (before, Qwen3.8 inherited Qwen4's MTP setting and failed
+with HTTP 500). `draft-mtp` on a model without an MTP head now warns and
+runs without speculation instead of failing the load. Paged MoE models
+read their routed experts ahead again: today's llama.cpp update renamed the
+scheduler's tensor copies and easyai's pager had stopped finding them.
+Details: spec.md "Model hot-swap, missing MTP head, paged read-ahead names".
+
+### 2026-12-19 — `[MODEL_Qwen3.8]` profile shipped in the default INI
+
+A profile for Qwen3.8 Flash Next (87 GiB MoE) joins `[MODEL_Qwen4]` in new
+INIs and is added by `--upgrade`: paged experts where it does not fit
+(`memory_mode = auto`, mmap kept, no mlock), native 256K context, no MTP (the
+GGUF has no head), `reasoning_effort = medium`. Details: spec.md "Qwen3.8
+model profile", LINUX_SERVER.md.
+
+### 2026-12-19 — Qwen4 tool calls no longer show as text while streaming
+
+With Qwen4 the raw `<tool_call><function=…>` blocks appeared in the reply
+(the tools still ran). The stream now hides that markup; tool calls show as
+the usual tool events. Details: spec.md "Control-typed reasoning / tool-call
+tags", rule 4.
+
+### 2026-12-19 — `rope_freq_scale` now really extends the context
+
+`rope_freq_scale` / `--rope-scale` is a context-extension factor (4 = 128K →
+512K), as every doc and the shipped INI already said, but easyai passed it
+to llama.cpp unconverted, where it means the inverse: `4` squeezed the
+window to a quarter. easyai now hands llama.cpp `1/factor`. No INI change
+needed; the banner shows `factor=4.00 (llama freq_scale=0.2500)`. Details:
+spec.md "`rope_freq_scale` is a context-extension factor".
+
+### 2026-12-19 — `[MODEL_Qwen4]` profile shipped in the default INI
+
+New installs get a `[MODEL_Qwen4]` profile, and `--upgrade` adds it to an
+existing `easyai.ini` that lacks one: native 1M context (no YaRN), MTP
+speculative decoding, `reasoning_effort = high`, the model's own sampling
+defaults. Details: spec.md "Qwen4 model profile", LINUX_SERVER.md.
+
+### 2026-12-19 — Qwen4: thinking no longer leaks into the reply; MTP works
+
+Qwen4 GGUFs mark `<think>`/`</think>`/`<tool_call>` as control tokens, which
+the engine printed as nothing: the whole reasoning showed up as the reply
+(plus an "incomplete response" warning) and tool calls disappeared. Those
+tags are now printed, and the split works streaming and non-streaming.
+`spec_type = draft-mtp` (Qwen4 ships an MTP head) also no longer fails on
+the second request. Details: spec.md "Control-typed reasoning / tool-call
+tags and the MTP draft context".
+
+### 2026-12-19 — iGPU: a model bigger than the GTT pages instead of failing
+
+On an AMD iGPU every prompt could fail with `engine error: model
+evaluation failed while feeding the prompt (code -3): GPU/backend
+compute failed` (and whisper with `failed to encode`). `memory_mode =
+auto` measured the model against system RAM only, so a 35.9 GiB
+Qwen4-35B-A3B went fully to a GPU whose heap (the GTT) was 29 GiB. The
+auto budget is now also capped by the GPU heap the driver reports, so
+that model loads `paged`. Separately, `install_easyai_server.sh` without
+`--gtt` no longer lowers an existing larger `ttm.pages_limit` to the
+29 GiB default; a box upgraded that way needs one `--upgrade --gtt N`
+and a reboot to get its GTT back. Details: spec.md "Disk-paged MoE
+experts" rules 2 and 11.
+
 ### 2026-12-19 — llama.cpp pin moved: Qwen4 loads
 
 Qwen4 GGUFs (architecture `qwen4exp`) stopped at `unknown pre-tokenizer type:
@@ -1705,7 +1798,7 @@ has a matching INI key (see [`easyai-server.md`](easyai-server.md) §1).
 | `--ngl N` | 99 | GPU layers (0 = CPU only). |
 | `--split-mode, -sm MODE` | `none` | Multi-GPU split strategy: `none`, `layer`, `row`, `tensor`. |
 | `--rope-scaling MODE` | `yarn` | RoPE scaling method: `none`, `linear`, `yarn`. |
-| `--rope-scale F` | 2 | RoPE frequency scale factor. |
+| `--rope-scale F` | 2 | Context-extension factor (2 = double the trained window; like llama.cpp's `--rope-scale`). |
 | `--yarn-orig-ctx N` | 131072 | YaRN original context size for scaling. |
 | `-t, --threads N` | hw cores | CPU threads. |
 | `-ctk, --cache-type-k TYPE` | `f16` | K-cache dtype (`f32`,`f16`,`bf16`,`q8_0`,`q4_0`,`q4_1`,`q5_0`,`q5_1`,`iq4_nl`). |
@@ -1849,7 +1942,7 @@ use `easyai-cli`.
 | `--ngl N` | 99 | GPU layers. |
 | `--split-mode, -sm MODE` | `none` | Multi-GPU split strategy: `none`, `layer`, `row`, `tensor`. |
 | `--rope-scaling MODE` | `yarn` | RoPE scaling method: `none`, `linear`, `yarn`. |
-| `--rope-scale F` | 2 | RoPE frequency scale factor. |
+| `--rope-scale F` | 2 | Context-extension factor (2 = double the trained window; like llama.cpp's `--rope-scale`). |
 | `--yarn-orig-ctx N` | 131072 | YaRN original context size for scaling. |
 | `-t, --threads N` | hw cores | CPU threads. |
 | `--no-tools` | off | Skip the built-in toolbelt. |
@@ -1933,7 +2026,7 @@ Full local engine. Header:
 | `.numa(strategy)` | `string` | off | `distribute` / `isolate` / `numactl` / `""`. |
 | `.split_mode(mode)` | `string` | `none` | Multi-GPU split: `none`, `layer`, `row`, `tensor`. |
 | `.rope_scaling(mode)` | `string` | `yarn` | RoPE scaling: `none`, `linear`, `yarn`. |
-| `.rope_freq_scale(f)` | `float` | 2 | RoPE frequency scale factor. |
+| `.rope_freq_scale(f)` | `float` | 2 | Context-extension factor (2 = double the trained window); passed to llama.cpp as `1/f`. |
 | `.yarn_orig_ctx(n)` | `int` | 131072 | YaRN original context size. |
 | `.enable_thinking(on)` | `bool` | on | Chat-template thinking flag. |
 | `.add_tool(t) / .clear_tools()` | call | — | Tool registration. |

@@ -46,6 +46,12 @@ int main() {
     CHECK(!is_expert_tensor("blk.3.ffn_gate_inp.weight"));
     CHECK(layer_of_tensor("blk.12.ffn_up_exps.weight") == 12);
     CHECK(layer_of_tensor("output.weight") == -1);
+    // scheduler copy names, old and new llama.cpp formats
+    CHECK(copy_source_name("Vulkan0#blk.0.ffn_up_exps.weight#0") == "blk.0.ffn_up_exps.weight");
+    CHECK(copy_source_name("s21#Vulkan0#blk.0.ffn_up_exps.weight") == "blk.0.ffn_up_exps.weight");
+    CHECK(copy_source_name("CUDA0#blk.7.ffn_down_exps.weight#12") == "blk.7.ffn_down_exps.weight");
+    CHECK(copy_source_name("blk.0.ffn_up_exps.weight").empty());
+    CHECK(copy_source_name("s3#Vulkan0#leaf_7").empty());
     CHECK(layer_of_tensor("blk.x.ffn") == -1);
     CHECK(layer_of_node("ffn_moe_topk-7", "ffn_moe_topk") == 7);
     CHECK(layer_of_node("ffn_moe_topk-", "ffn_moe_topk") == -1);
@@ -71,7 +77,35 @@ int main() {
         in.unified_memory = true;
         const auto p = plan_memory(in);
         CHECK(p.mode == MemoryMode::Gpu);
-        CHECK(p.weight_budget == 91 * GiB - memory_reserve(91 * GiB));
+        // the 85 GiB heap (GTT) is the smaller ceiling: 85 − 85/32
+        CHECK(p.weight_budget == 85 * GiB - (85 * GiB) / 32);
+        CHECK(p.reason.find("iGPU heap") != std::string::npos);
+    }
+    {   // ai-pro 2026-12-19: GTT back at 29 GiB (+512 MiB carve-out), 35.9 GiB
+        // Qwen4 → paged; judged against RAM alone it went to the GPU and every
+        // decode failed
+        PlanInput in;
+        in.model = moe(36 * GiB, 20 * GiB);
+        in.ram_total = 91 * GiB;
+        in.gpu_total = 29 * GiB + GiB / 2;
+        in.unified_memory = true;
+        const auto p = plan_memory(in);
+        CHECK(p.mode == MemoryMode::Paged);
+        CHECK(p.weight_budget < 29 * GiB);
+        CHECK(p.reason.find("iGPU heap (GTT)") != std::string::npos);
+        // a model that fits the heap still goes to the GPU
+        in.model = moe(20 * GiB, 14 * GiB);
+        CHECK(plan_memory(in).mode == MemoryMode::Gpu);
+    }
+    {   // a heap larger than RAM does not raise the RAM budget
+        PlanInput in;
+        in.model = moe(10 * GiB, 8 * GiB);
+        in.ram_total = 32 * GiB;
+        in.gpu_total = 64 * GiB;
+        in.unified_memory = true;
+        const auto p = plan_memory(in);
+        CHECK(p.weight_budget == 32 * GiB - memory_reserve(32 * GiB));
+        CHECK(p.reason.find("unified RAM") != std::string::npos);
     }
     {   // 150 GiB MoE on the same box → paged
         PlanInput in;

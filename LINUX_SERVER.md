@@ -396,7 +396,7 @@ Sections:
 | `frequency_penalty` | float | 0.0 -- 2.0 | 0.05 | Per-token penalty proportional to appearance count. 0.0 = disabled. |
 | `split_mode` | string | `none` / `layer` / `row` / `tensor` | `none` | GPU split strategy for multi-GPU setups. |
 | `rope_scaling` | string | `none` / `linear` / `yarn` | `yarn` | RoPE positional encoding scaling for context extension. |
-| `rope_freq_scale` | float | -- | 2 | Scaling factor for RoPE frequencies. |
+| `rope_freq_scale` | float | -- | 2 | Context-extension factor: 2 doubles the trained window (128K → 256K). Same meaning as llama.cpp's `--rope-scale`; easyai passes `1/factor` to llama.cpp. Below 1 shrinks the window. |
 | `yarn_orig_ctx` | int | -- | 131072 | Model's original training context length before YaRN extension. |
 
 **`[MODEL_<pattern>]` — per-model ENGINE overrides**
@@ -427,6 +427,30 @@ top_k       = 30
 [MODEL_Qwen3]
 temperature = 0.3
 ```
+
+**Shipped `[MODEL_Qwen4]` profile (2026-12-19).** The installer's INI and
+`resources/easyai.ini.example` carry a profile for the Qwen4 family, and
+`--upgrade` appends it once to an existing INI that has no `[MODEL_Qwen4]`
+(an operator's own `[MODEL_Qwen4]`, any case, is left alone). It turns off
+the `[ENGINE]` YaRN stretch (`rope_scaling = none`, `rope_freq_scale = 1.0`:
+Qwen4 is trained for 1M tokens), drafts with the GGUF's MTP head
+(`spec_type = draft-mtp`, `spec_draft_n_max = 2`), uses `reasoning_effort =
+high` (the template knows xhigh | high | low | off) and the GGUF's sampling
+defaults. The load log says `model profile: [MODEL_Qwen4] matched` and
+`rope: scaling=none factor=1.00`.
+
+**Shipped `[MODEL_Qwen3.8]` profile (2026-12-19).** Same mechanism (template,
+example INI, added once by `--upgrade`) for Qwen3.8 Flash Next, a
+`qwen4exp` preview MoE (512 experts, 10 active, ~87 GiB at UD-IQ4_XS). It
+is set up for paging: `memory_mode = auto` (it exceeds an 85 GiB GTT, so
+the routed experts stream from the mmap'd GGUF; on a box where it fits it
+loads on the GPU), `mlock = off` / `no_mmap = off` (paging needs the
+mmap), `expert_cache = auto` (off on an iGPU, measured faster) with expert
+prefetch on. Native 256K context (`context = 262144`, `rope_scaling =
+none`), `spec_type = none` (the GGUF has no MTP head), `reasoning_effort
+= medium` (the template knows xhigh | medium | low), GGUF sampling
+defaults. The load log says `model profile: [MODEL_Qwen3.8] matched` and
+`memory: mode=paged`.
 
 The installer drops a fully-populated `easyai.ini` (every key
 documented inline). On `--upgrade` we **leave it alone** — your edits
@@ -867,7 +891,7 @@ Full flag table (showing current defaults):
 | `--max-tokens` | 12288 | Max tokens per response. |
 | `--split-mode` | `none` | GPU split strategy (`none` / `layer` / `row` / `tensor`). |
 | `--rope-scaling` | `yarn` | RoPE scaling method (`none` / `linear` / `yarn`). |
-| `--rope-scale` | 2 | RoPE frequency scaling factor. |
+| `--rope-scale` | 2 | Context-extension factor (2 = double the trained window). |
 | `--yarn-orig-ctx` | 131072 | Original training context length for YaRN. |
 
 ---
@@ -919,6 +943,17 @@ Since 2026-05-12: re-running the installer with a **different**
 with "already present; skipping" and leaving the stale value behind.
 After reboot, verify with `cat /proc/cmdline` (or `grep ttm.pages
 /proc/cmdline`).  Same `--gtt` value across re-runs still no-ops.
+
+Since 2026-12-19: a re-run **without** `--gtt` keeps an existing larger
+`ttm.pages_limit` ("keeping ttm.pages_limit=… pass --gtt N to change
+it"); the 29 GiB default only raises a smaller limit or adds a missing
+one. Before, an `--upgrade` without `--gtt` on a box set up with
+`--gtt 85` silently cut the GTT back to 29 GiB at the next reboot, and a
+model that no longer fitted failed every prompt with `GPU/backend
+compute failed`. If that happened to you, re-run once with your size,
+e.g. `--upgrade --gtt 85`, and reboot. easyai-server also now checks the
+GTT itself: with `memory_mode = auto` a model bigger than the GTT loads
+`paged` instead of going to the GPU.
 
 ### Model uses a tool that's disabled in the INI
 

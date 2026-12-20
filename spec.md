@@ -380,6 +380,383 @@ library users and the server all get it. Parsing the template's
 the ladder retry is template-agnostic and costs a few extra Jinja renders
 only on the first rejected request per model.
 
+## Control-typed reasoning / tool-call tags and the MTP draft context (AUTHORITATIVE — 2026-12-19)
+
+**Plain words.** Qwen4 GGUFs type `<think>`, `</think>`, `<tool_call>` and
+`</tool_call>` as CONTROL tokens. The engine rendered every generated token
+with `common_token_to_piece(special=false)`, which turns control tokens into
+"", so the reasoning never closed (the webui showed the thinking as the
+reply, then the "incomplete response" warning) and tool calls vanished.
+Separately, `spec_type = draft-mtp` failed on every request after the first.
+
+### Rules
+
+1. At every load the Engine collects the vocab's CONTROL, non-EOG tokens
+   whose text passes `easyai::renders_control_piece` (exactly `<think>`,
+   `</think>`, `<thinking>`, `</thinking>`, `<tool_call>`, `</tool_call>`)
+   and renders those with `special=true`; all other tokens keep
+   `special=false`. The load logs `[easyai] control tokens rendered as
+   text: …` when any were found (Qwen4: all four).
+2. `parse_assistant` splits a `<think>…</think>` block out of `content`
+   into `reasoning_content` not only when the PEG parser threw but also
+   when it returned a leading `<think>` block (or a bare `</think>` with no
+   opener) as content — templates whose parser is content-only.
+3. Before a prompt is fed to the target and the speculative pipeline, the
+   draft context (`ctx_dft`, MTP / draft-simple) is trimmed to the target's
+   cached prefix (`sync_draft_ctx`: cleared at n_past 0, `seq_rm` from
+   n_past otherwise), in both `feed_prompt` and the chat path.
+4. (Added 2026-12-19, Gustavo: "ele colocou saidas que deveriam fazer algo,
+   fix please" — the raw `<tool_call><function=…>` blocks of hop 0 showed
+   in the reply, glued to hop 1's "Hi!".) The streaming handler runs
+   `easyai::hide_tool_call_markup` on the content of every partial parse
+   and of the final parse: complete `<tool_call>…</tool_call>` spans are
+   removed, an unclosed one is cut to the end, and a tail that is a prefix
+   of `<tool_call>` is held back, so streamed content stays monotonic. The
+   calls still run (engine hermes recovery) and reach the client as
+   `easyai.tool_call` / `easyai.tool_result` events. Needed because the
+   Qwen4 template has no tool-call rule for the partial parser, and rule 1
+   made the tags visible text.
+
+### Decisions
+
+- **A fixed tag list, not "every control token".** Rendering all control
+  tokens would leak `<|vision_pad|>`-style tokens into replies; upstream
+  llama-server uses the template's `preserved_tokens` for the same reason.
+  The list is the tags easyai's own parsers and recoveries search for.
+- **Sync the draft context at the feed, not at every clear.** Six code
+  paths clear or trim the target KV; each one missing the draft side
+  produced `llama_process(ctx_dft) head=0 failed rc=-1 (pos=0)`. One trim
+  where both are fed covers all of them and any future one.
+- Measured 2026-12-19 on ai-pro, CPU-only test server (ngl 0, the live GPU
+  was busy): Qwen4-35B-A3B decode 17.4 → 14.4 and 26.3 → 18.0 ms/char with
+  `draft-mtp`, `spec_draft_n_max = 2` (≈ 1.2–1.45×). Not yet measured on
+  the 890M.
+
+## Engine callbacks end with the request (AUTHORITATIVE — 2026-12-19)
+
+**Plain words.** A streaming chat request followed by a non-streaming one
+crashed the server (SIGSEGV). The streaming handler installs `on_token`,
+`on_tool`, `on_hop_reset`, `on_prompt_eval`, `on_prompt_progress` and
+`on_incomplete_retry` lambdas on the shared Engine. They capture the
+handler's locals and the httplib `DataSink` by reference, and they were
+never removed. The next request that generated without installing its own
+(the sync path, e.g. client-supplied tools) called the finished stream's
+prompt-progress lambda, which wrote into a dead sink (core of 2026-12-19
+21:52: `Engine::generate` → `handle_chat_stream` lambda →
+`httplib::detail::write_content_chunked`). coredumpctl also lists SIGSEGVs
+of the installed `/usr/bin/easyai-server` (2026-11-14 and 2026-12-19
+18:00), likely the same bug.
+
+### Rules
+
+1. `Engine::clear_callbacks()` drops all six callbacks;
+   `Engine::has_callbacks()` reports whether any is set.
+2. The streaming content provider clears them on every way out (an RAII
+   guard declared right after it takes `engine_mu`, so it also runs on a
+   throw and runs before the lock is released).
+3. `ServerCtx::reset_engine_defaults()`, which every request and model
+   swap calls under `engine_mu` before using the engine, clears them
+   first: no request starts with another request's callbacks.
+
+### Decisions
+
+- **Both, not one.** Rule 2 fixes the source (nothing outlives the stream
+  that owns it); rule 3 makes any future handler that forgets a guard
+  harmless.
+- Verified 2026-12-19 on a test server (port 18080, Gemma 4): stream, then
+  two sync requests with a client tool, then a sync and a stream request.
+  All answered and no core was written; before the fix the first sync
+  request crashed. Model-free test: `tests/test_reasoning_effort.cpp`
+  (`clear_callbacks` / `has_callbacks`).
+
+## Special tokens reach the chat parser with their ids (Gemma 4) (AUTHORITATIVE — 2026-12-19)
+
+**Plain words.** Gemma 4 replies came back with raw template markup as the
+reply: `content` started with `<|turn>model\n<|channel>thought\n…` and
+ended with `<channel|><|tool_call>call:datetime{}<tool_call|>`, the
+reasoning was never split (`reasoning=0`) and the asked-for tool never ran.
+The installed `/usr/bin/easyai-server` did the same: the bug predates the
+prompt cache. Cause: the pinned llama.cpp's PEG chat parsers match special
+tokens (`<|turn>`, `<|channel>`, `<channel|>`, `<|tool_call>`, …) by
+**token id** (`p.token(...)`), not by text, and easyai handed them
+`common_chat_input(text)`, which carries no ids. No rule matched, so
+the generation prompt plus the whole reply fell into `content`.
+
+### Rules
+
+1. Every `common_chat_parse` call in easyai gets its input from
+   `easyai::chat_parse_input(text, parser.tokens())`: each occurrence of a
+   special piece the template's arena knows (the vocab's CONTROL /
+   USER_DEFINED tokens, longest match first) carries that piece's id, and
+   every other UTF-8 codepoint carries a neutral id (the lowest id that is
+   not special), so a special spans exactly its own text. With no specials
+   (no vocab) it is `common_chat_input(text)`, the old input.
+2. The parser params come from `easyai::chat_parser_params(chat_params)`:
+   the template's PEG arena, plus the generation prompt passed through
+   `chat_parse_input` (llama.cpp prepends it to every parse; text-only it
+   breaks `<|turn>model\n` the same way).
+3. The sites: `Engine::parse_assistant` (every hop, sync and streaming),
+   and the streaming handler's partial and final parses. The streaming
+   handler builds its parser input one piece at a time (`accumulated_in`,
+   reset with `accumulated` on a hop reset): pieces are whole tokens, so a
+   special piece always arrives whole.
+
+### Decisions
+
+- **Mark the text, not the sampled ids.** The real ids are known in the
+  sample loop, but the streaming handler only sees pieces through
+  `on_token(std::string)`, and changing that public callback for one
+  parser detail is out of proportion. Marking by text gives the same ids
+  for every special the model actually emits; the only difference is a
+  model spelling `<|channel>` out of ordinary tokens, which would then
+  count as the marker. Upstream already does this for the generation
+  prompt (`common_chat_input_tokenize`).
+- **A neutral id on every codepoint, not only on the specials.** The PEG
+  token matcher and the `until` trie treat a token as spanning up to the
+  next marked byte; with only the specials marked, a matched `<|channel>`
+  swallowed the reasoning after it.
+- **Cost.** Gemma 4's vocab has 24 special pieces: 0.3 µs per streamed
+  piece, 0.1 ms for a 10 KB reply (vocab-only probe, 2026-12-19).
+- Verified 2026-12-19 on a test server (port 18080, Gemma4-26B-A4B Q4_K_M,
+  paged): the datetime request parses as `content=0 reasoning=251
+  tool_calls=1`, `datetime` runs and hop 1 answers with clean content;
+  streaming sends the reasoning as `reasoning_content` deltas and clean
+  `content`; a client-supplied `get_weather` tool comes back as
+  `tool_calls` `{"city":"Lisbon"}`. Model-free test:
+  `tests/test_reasoning_effort.cpp` (llama.cpp's Gemma 4 template, fake
+  token ids), which also shows the text-only input still fails.
+
+## Qwen4 model profile (AUTHORITATIVE — 2026-12-19)
+
+Gustavo: "create a Qwen4 specific configuration and add it please and also
+add to our default ini".
+
+### Rules
+
+1. `install_easyai_server.sh` holds the `[MODEL_Qwen4]` block once, in
+   `qwen4_profile()`; the INI template writes it (after `[MODEL_Qwen3.6]`)
+   and `resources/easyai.ini.example` carries a byte-identical copy
+   (`tests/test_installer.sh` compares them).
+2. `--upgrade` keeps an existing INI and runs `ini_add_qwen4_profile`: the
+   block is appended once when no `[MODEL_Qwen4]` section exists (matched
+   case-insensitively); an existing one is never changed. The live INI on
+   ai-pro gets it this way, in the same run that installs the binary with
+   the MTP draft-context fix (a hand edit before that would have enabled
+   `draft-mtp` on a binary that fails every second request).
+3. Contents: `rope_scaling = none` + `rope_freq_scale = 1.0` (native
+   1,048,576-token context, `qwen4exp.context_length`; overrides the
+   `[ENGINE]` YaRN keys), `context = 524288`, `spec_type = draft-mtp`,
+   `spec_draft_n_max = 2`, `reasoning_effort = high`, the GGUF's
+   `general.sampling` values (temperature 1.0, top_p 0.95, top_k 20) with
+   min_p 0, repeat_penalty 1.0, presence_penalty 1.5, frequency_penalty
+   0.05, `max_tokens = 32768`, q8_0 K/V, flash_attn, mlock + no_mmap,
+   split_mode none, `alias = Qwen4+`.
+
+### Decisions
+
+- **No YaRN for Qwen4.** The model is trained for 1M tokens; stretching
+  RoPE only costs quality. `none` also makes llama.cpp force the frequency
+  scale to 1, so the profile is immune to the `[ENGINE]` value.
+- **`high`, not `xhigh`/`max`.** The Qwen4 template accepts xhigh, high,
+  low and off and defaults to high; `max` was being remapped to xhigh, which
+  made every reply (even "hi") think for a long time.
+- **`max_tokens = 32768`.** Thinking at high can pass the 12288 the other
+  profiles use, and a cut inside `<think>` reads as an incomplete reply.
+- Verified 2026-12-19 on ai-pro with a test server (CPU, paged): the profile
+  matched through the `ai.gguf` symlink, `rope: scaling=none
+  freq_scale=1.00` over an `[ENGINE]` with `rope_freq_scale = 4`, MTP on,
+  two consecutive chats answered with reasoning and content split.
+
+## Prompt cache across requests (AUTHORITATIVE — 2026-12-19)
+
+Gustavo: "how can we push the tokens per second for my qwen3.8 flash 177B
+higher, now it is around 4tk/s" → "Yes, build it".
+
+**Plain words.** Qwen3.8 decodes at 8.4 tok/s (measured; bound by memory
+traffic, not threads, disk or the pager). The ~4 tok/s seen in the webui
+was the prompt: every request cleared the KV cache and re-read the whole
+prompt (system + tools + every earlier turn) at ~105 tok/s, 26-40 s before
+the first word. Now a request reuses what the previous one left in the
+cache and reads only the new part.
+
+### Rules
+
+1. `Engine::clear_history()` no longer clears the KV cache; `clear_kv()`,
+   `reset()`, a failed prompt feed and the retry paths do (`kv_reset`).
+2. `Engine::Impl::kv_tokens` mirrors seq 0: every prompt token fed and every
+   generated token decoded (both decode loops). `generate()` tokenizes the
+   full prompt and calls `reuse_prefix(all)`: n = common prefix with
+   `kv_tokens`, capped at the KV size and at `all.size() - 1` (one token is
+   always evaluated, for the logits); then `seq_rm(n, -1)` on the target and
+   the draft context. Anything the cache cannot vouch for → full reset.
+3. Recurrent / hybrid memory (`llama_model_is_recurrent || _is_hybrid`:
+   Mamba, Qwen Next, qwen4exp = Qwen4 and Qwen3.8) cannot roll back. Its
+   state is reused as is only when every KV cell is in the shared prefix;
+   otherwise the newest checkpoint with n_tokens <= n is restored
+   (`llama_state_seq_set_data_ext`, `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`:
+   the recurrent part only, target and draft) and the attention KV is
+   trimmed to it. Checkpoints are taken before the LAST prompt token of
+   every prompt (a one-token split), at most 3 kept, invalid ones dropped.
+4. Sliding-window models (`llama_model_n_swa > 0`, no swa_full) reuse only
+   when the window before the first re-evaluated token is still cached
+   (`seq_pos_min < n - n_swa + 2`), as llama-server does.
+5. Server prompt stability: the system preamble states the DATE only
+   (`preamble::Options::time_in_message`); the exact time is a
+   `[current time: …]` line appended to the newest user message
+   (`preamble::time_note()`), remembered per message text
+   (`ServerCtx::time_notes`, 256 entries) and re-attached when the client
+   re-sends that message as history, so turn N+1's prompt is a byte-exact
+   extension of turn N's. The AVAILABLE TOOLS session-info block is sent
+   every turn (it was first-turn only, which changed the system prompt on
+   turn 2).
+6. The load logs `[easyai] prompt cache: on (…)`; `--verbose` logs each
+   checkpoint and its size; `prompt eval: N tok (M cached)` shows the reuse.
+
+### Decisions
+
+- **Checkpoint before the last token only.** A checkpoint before the newest
+  user message split the prompt into two multi-token chunks; on a paged MoE
+  each chunk costs ~3 s (it touches nearly every expert), so it doubled the
+  cost. With the history re-sent byte-exact (rule 5) the last-token
+  checkpoint covers both the next turn and tool-call hops.
+- **Time in the message, not the system prompt.** A to-the-second timestamp
+  near the top of the prompt invalidated everything after it. Local / cli
+  keep the old full timestamp (they do not re-send history).
+- **3 checkpoints.** 112.6 MiB each on Qwen3.8 (recurrent state only,
+  independent of context length).
+- Measured 2026-12-19 on test servers (port 18080, 4-turn chat re-sending
+  the history, one turn with a tool call), first word cold → cached turns:
+  Qwen3.8 paged 25.8 s → 4.2-4.6 s (90-119 new tokens); Qwen4 + MTP
+  12.8 s → 1.7-2.3 s; Gemma 4 26B (sliding window) 8.8 s → 1.4-1.5 s.
+  Replies kept the conversation's context; tool hops reused the cache.
+
+## Model hot-swap, missing MTP head, paged read-ahead names (AUTHORITATIVE — 2026-12-19)
+
+Gustavo pasted the live log of a /models Run of Qwen3.8 ("3.8"): "expert
+pager on 0 MoE layers … no host experts found", then "context type MTP
+requested but model doesn't contain MTP layers" and HTTP 500.
+
+**Plain words.** Three faults. (a) A /models hot-swap reloaded the new GGUF
+with the OLD model's settings, so Qwen3.8 got `[MODEL_Qwen4]`'s draft-mtp,
+512K context and mlock. (b) Asking for MTP on a model without an MTP head
+failed the whole load. (c) Since the llama.cpp pin 6e57182 the scheduler
+names a weight's device copy `s<split>#<backend>#<name>` instead of
+`<backend>#<name>#<n>`; the pager parsed the old shape only, found no host
+experts and never read ahead (every paged MoE, not just Qwen3.8).
+
+### Rules
+
+1. `main()` keeps `base_args` (INI + CLI, before any `[MODEL_*]` overlay)
+   and installs `ServerCtx::swap_model`. `/models/api/run` calls it: copy
+   `base_args`, set the new path, `resolve_model_profile`, destroy the old
+   `Engine` (assign a fresh one, so both models are never resident), run
+   `configure_engine`, `load()`, then apply the new sampling baseline,
+   reasoning effort, `no_think` and model id (profile alias, else the file
+   basename). Startup uses the same `resolve_model_profile`,
+   `configure_engine`, `sampling_baseline` and `normalise_reasoning_effort`,
+   so a swapped-in model gets exactly what a restart would give. It logs
+   `hot-swap profile=… ctx=… spec=… memory=… effort=…`.
+2. `spec_type = draft-mtp` on a model whose GGUF has no
+   `<arch>.nextn_predict_layers` (or 0), or whose MTP context /
+   `common_speculative_init` fails, logs `warning: spec_type=draft-mtp
+   ignored — …; running autoregressive` and loads without speculation.
+3. `paging::copy_source_name` takes the last `#`-separated segment that
+   contains a `.` as the weight's name; `ExpertPager::attach` uses it for
+   both copy-name shapes. `tests/test_paging` covers both.
+
+### Decisions
+
+- **A fresh Engine per swap, not `Engine::reload`.** The server only calls
+  setters for non-default values, so a reused engine silently keeps the
+  previous model's mlock, spec type, context and so on. `Engine::reload`
+  stays for library users and as the fallback when `swap_model` is unset.
+- **Warn, don't fail, on a missing MTP head.** An `[ENGINE]`-wide draft-mtp
+  is reasonable when most models have the head; the one that lacks it
+  should still serve.
+- Verified 2026-12-19 on test servers (port 18080, CPU): Qwen4 start (MTP
+  on) → `/models/api/run` Qwen3.8 → `hot-swap profile=MODEL_Qwen3.8
+  ctx=8192 spec=none memory=paged effort=medium`, model id `Qwen3.8+`, a
+  tool-using chat answered; Qwen3.8 with `--spec-type draft-mtp` logs the
+  warning and serves; Qwen4 paged: `expert pager on 40 MoE layers` (was 0).
+
+## Qwen3.8 model profile (AUTHORITATIVE — 2026-12-19)
+
+Gustavo: "also add the Qwen3.8 session with all the best options for MOE
+active like Qwen4 also add it to the repo".
+
+### Rules
+
+1. Same mechanism as the Qwen4 profile: one copy in `qwen38_profile()`,
+   written by the INI template after `[MODEL_Qwen4]`, a byte-identical copy
+   in `resources/easyai.ini.example` (`tests/test_installer.sh` compares
+   them), and `ini_add_qwen38_profile` on `--upgrade` (appended once when
+   no `[MODEL_Qwen3.8]` exists, any case; never changes an existing one).
+2. Contents: `memory_mode = auto`, `expert_cache = auto`,
+   `no_expert_prefetch = off`, `mlock = off`, `no_mmap = off`,
+   `context = 262144`, `rope_scaling = none`, `rope_freq_scale = 1.0`,
+   `spec_type = none`, `reasoning_effort = medium`, the GGUF's
+   `general.sampling` values (temperature 1.0, top_p 0.95, top_k 20) with
+   min_p 0, repeat_penalty 1.0, presence_penalty 1.5, frequency_penalty
+   0.05, `max_tokens = 32768`, q8_0 K/V, flash_attn, split_mode none,
+   `alias = Qwen3.8+`.
+
+### Decisions
+
+- **Facts from the GGUF on ai-pro** (`Qwen3.8-Flash-Next-UD-IQ4_XS`, 4
+  splits): arch `qwen4exp`, 512 experts / 10 used, 48 layers (full
+  attention every 4th), `context_length = 262144`, no `nextn_predict_layers`
+  (no MTP head), template efforts xhigh (default, `high` maps to it) |
+  medium | low.
+- **Paging, not pinning.** 87.2 GiB of weights exceed the 85 GiB GTT and the
+  RAM budget; auto already chose paged on the live box (journal 2026-12-18).
+  `mlock`/`no_mmap` off says so explicitly instead of inheriting `[ENGINE]`'s
+  `on` and relying on "ignored (paging needs the mmap)". `auto` rather than
+  `paged` so the same profile loads fully on a box where it fits.
+- **No speculation.** draft-mtp needs the head this GGUF lacks; ngram
+  modes are not wired in easyai.
+- **`medium`.** Paged decode is disk-bound; xhigh thinks for minutes.
+- Verified 2026-12-19 with a test server: `[MODEL_Qwen3.8] matched` for the
+  split-1 basename, `memory: mode=paged (auto: weights 87.2 GiB …)`. No
+  generation run beside the live server (an 87 GiB paged load).
+
+## `rope_freq_scale` is a context-extension factor (AUTHORITATIVE — 2026-12-19)
+
+Gustavo: "Yes, fix it" (to fixing the inverted `rope_freq_scale`).
+
+**Plain words.** Every easyai doc, the installer and the live INI wrote
+`rope_freq_scale = 4` meaning "stretch 128K to 512K". easyai handed that
+number to llama.cpp unchanged, but llama.cpp's `freq_scale` is the
+inverse (`factor = 1/freq_scale`), so `4` squeezed positions to a quarter
+instead. Every model inheriting `[ENGINE]` with YaRN ran with a wrong RoPE.
+
+### Rules
+
+1. The INI key `rope_freq_scale`, the `--rope-scale` flag and
+   `Engine::rope_freq_scale(f)` all take an **extension factor**: 2 doubles
+   the trained window, 4 quadruples it. Same meaning as llama.cpp's own
+   `--rope-scale`.
+2. `Engine::rope_freq_scale` converts once, through
+   `easyai::rope_freq_scale_from_factor()`: factor <= 0 -> 0 (model
+   default), else `1/factor` into `llama_context_params::rope_freq_scale`.
+   No other place converts.
+3. The server banner prints both: `rope: scaling=… factor=F (llama
+   freq_scale=1/F)`. A value strictly between 0 and 1 logs a warning that
+   it shrinks the window and names the inverse.
+4. Existing INIs keep their values: they were written as factors (installer
+   `rope_freq_scale="4"`, profile comments "set 8 for 1M"), so after this
+   change they mean what their comments say. `tests/test_reasoning_effort`
+   checks the conversion.
+
+### Decisions
+
+- **Fix the meaning, not the INIs.** Every user-facing text already said
+  "factor"; only design.md said "0.25 for 4x". Converting at the boundary
+  makes the shipped and live INIs correct without a migration; flipping the
+  INI values instead would have kept a key whose name and docs disagree
+  with its effect.
+- **Warn, don't auto-correct, below 1.** A value under 1 is a legal (if
+  odd) compression; guessing the operator meant the inverse could be wrong.
+
 ## `/models` catalog: popular ∪ recent snapshot + live search (AUTHORITATIVE — 2026-10-04)
 
 **Plain words.** The model browser looked "utterly incomplete": unsloth,
@@ -2782,6 +3159,14 @@ Three tiers, one per kind of memory:
    model that pages.
    On ai-pro (91.2 GiB RAM) the budget is 85.5 GiB, so Ornith-1.5-122B
    (≈ 75 GiB of tensors) keeps loading exactly as before.
+   **2026-12-19:** on unified memory the budget is also capped by the GPU
+   heap the device reports (`ggml_backend_dev_memory` total — on AMD/RADV
+   the 512 MiB carve-out + the GTT, i.e. `ttm.pages_limit`): budget =
+   min(RAM − max(4 GiB, RAM/16), heap − max(512 MiB, heap/32)). When the
+   heap is the smaller one the reason names it ("… of the iGPU heap
+   (GTT)"). With an 85 GiB GTT ai-pro's budget is 82.3 GiB (Ornith still
+   `gpu`); with a 29 GiB GTT it is 28.5 GiB, so Qwen4-35B-A3B Q4_K_M
+   (35.9 GiB) loads `paged` instead of failing every decode.
 3. `paged`, MoE model: the GGUF is mmap'd (`load_mode = mmap`, nothing
    pinned; an INI `mlock`/`no_mmap` is ignored and the reason says so);
    the routed experts (`blk.N.ffn_{gate,up,down,gate_up}_exps`, llama.cpp's
@@ -2868,8 +3253,28 @@ Three tiers, one per kind of memory:
     (`tests/test_ini_keys.sh`) fails when any `kFlags()` row with a CLI flag
     and an INI key is missing from its section of
     `resources/easyai.ini.example` or from `easyai-server.md`.
+11. AMD iGPU GTT (2026-12-19). `install_easyai_server.sh` writes
+    `ttm.pages_limit` from `--gtt N` (default 29 GiB). Without `--gtt` an
+    existing larger `ttm.pages_limit` in `/etc/default/grub` is kept
+    ("keeping ttm.pages_limit=…") — the default only raises a smaller
+    limit or adds a missing one; an explicit `--gtt N` always wins, lower
+    or higher (`gtt_target_pages`, tested by `tests/test_installer.sh`).
 
 ### Decisions
+
+- **The iGPU heap caps the auto budget (2026-12-19).** On ai-pro an
+  `--upgrade` without `--gtt` set `ttm.pages_limit` back to the 29 GiB
+  default (grub edited 2026-11-21, the box rebooted on 2026-12-10). The
+  next model, Qwen4-35B-A3B (35.9 GiB), was judged against 85.5 GiB of
+  RAM, went to `gpu` with `ngl = 99`, the load itself succeeded, and every
+  prompt then failed with `ggml_backend_sched_graph_compute_async failed
+  with error -1` (GTT 30.6 of 31.1 GB used; whisper's encoder failed on
+  the same exhausted heap). The load-failure fallback of rule 2 never
+  fired because nothing failed until the first decode. RAM alone is the
+  wrong measure on an iGPU: the driver's heap is the real ceiling, and
+  Vulkan already reports it, so the planner takes the smaller of the two.
+  The installer was fixed at the same time (rule 11) so an upgrade can no
+  longer shrink a GTT the operator chose.
 
 - **Reuse llama.cpp's GPU expert cache; do not write a second one.** Only
   the graph builder can point a matmul at a device copy of an expert, and

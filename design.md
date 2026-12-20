@@ -65,7 +65,10 @@ can link `libeasyai-cli` without touching llama.cpp at all.
 
 * **Streaming is in.** The HTTP layer now mirrors `llama-server`'s
   incremental pipeline: every generated token is fed to
-  `common_chat_parse(text, is_partial=true, parser_params)`,
+  `common_chat_parse(text, is_partial=true, parser_params)`
+  (input built with `easyai::chat_parse_input`, so special tokens carry
+  their ids — the PEG rules match them by id; spec.md "Special tokens
+  reach the chat parser with their ids"),
   diffed against the previous parsed message via
   `common_chat_msg_diff::compute_diffs()`, and emitted as standard
   OpenAI-shape SSE deltas (`delta.reasoning_content` /
@@ -504,7 +507,7 @@ long-context inference:
 |---|---|---|---|
 | `Engine::split_mode(const std::string & mode)` | `"none"` / `"layer"` / `"row"` / `"tensor"` | (llama.cpp default, typically `"layer"`) | `params.split_mode` enum |
 | `Engine::rope_scaling(const std::string & type)` | `"none"` / `"linear"` / `"yarn"` | `"none"` (use model metadata) | `params.rope_scaling_type` enum |
-| `Engine::rope_freq_scale(float scale)` | any float; 0.0 = default | 0.0 | `params.rope_freq_scale` |
+| `Engine::rope_freq_scale(float factor)` | extension factor; 0.0 = default | 0.0 | `params.rope_freq_scale = 1/factor` |
 | `Engine::yarn_orig_ctx(int ctx)` | any int; 0 = model default | 0 | `params.yarn_orig_ctx` |
 
 **`split_mode`** controls how tensor work is partitioned across
@@ -532,10 +535,14 @@ window:
   Better quality at high extension ratios (8-16x), slightly
   more compute.
 
-`rope_freq_scale` is the frequency-domain scaling factor used by
-both `linear` and `yarn`.  A value of 0.0 tells llama.cpp to use
-the model's built-in default.  Typical values for a 4x extension
-are around 0.25 (linear) or auto-computed (yarn).
+`rope_freq_scale` is the context-EXTENSION factor used by both
+`linear` and `yarn`: 2 doubles the trained window, 4 quadruples it
+(128K -> 512K).  easyai converts it with
+`rope_freq_scale_from_factor()` and hands llama.cpp `1/factor`
+(llama.cpp's own freq_scale is the inverse, exactly as its
+`--rope-scale` flag does).  A value of 0.0 tells llama.cpp to use
+the model's built-in default.  (Before 2026-12-19 the value went to
+llama.cpp unconverted, so `4` shrank the window to 1/4.)
 
 `yarn_orig_ctx` sets the original context size that YaRN uses as
 its reference window.  0 means "read from model metadata."  Only

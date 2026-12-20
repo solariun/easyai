@@ -36,6 +36,9 @@
 struct common_chat_params;
 struct common_chat_templates;
 struct common_chat_templates_inputs;
+struct common_chat_input;
+struct common_chat_parser_params;
+struct common_peg_tokens;
 
 namespace easyai {
 
@@ -254,8 +257,10 @@ class Engine {
     Engine & split_mode   (const std::string & mode);
     // RoPE scaling type: "none", "linear", "yarn". Default unspecified.
     Engine & rope_scaling (const std::string & type);
-    // RoPE frequency scale factor. 0.0 = default (no scaling).
-    Engine & rope_freq_scale(float scale);
+    // RoPE context-extension factor: 2 doubles the trained window, 4
+    // quadruples it (128K -> 512K).  0.0 = model default.  llama.cpp's
+    // own freq_scale is the inverse; see rope_freq_scale_from_factor().
+    Engine & rope_freq_scale(float factor);
     // YaRN original context length. 0 = use model default.
     Engine & yarn_orig_ctx(int ctx);
 
@@ -341,6 +346,13 @@ class Engine {
     Engine & on_incomplete_retry (IncompleteRetryCallback   cb);
     Engine & on_prompt_eval      (PromptEvalCallback        cb);
     Engine & on_prompt_progress  (PromptProgressCallback    cb);
+    // Drop every callback above (2026-12-19). A callback that captures a
+    // caller's locals must not outlive them: the server's streaming
+    // handler left its lambdas installed and the next non-streaming
+    // request called into the finished stream (SIGSEGV).
+    Engine & clear_callbacks();
+    // True while any callback above is set.
+    bool     has_callbacks() const;
 
     // ---------------- lifecycle --------------------------------------------
     bool load();              // loads gguf + builds context. returns true on success.
@@ -409,7 +421,10 @@ class Engine {
     };
     void replace_history(const std::vector<HistoryMessage> & messages);
 
-    // Direct access for advanced HTTP scenarios.
+    // Direct access for advanced HTTP scenarios. Clears the message history
+    // only: the KV cache stays, and the next generate() reuses whatever
+    // prefix it shares with the new prompt (prompt cache, 2026-12-19).
+    // clear_kv() / reset() empty the cache too.
     void clear_history();
 
     // Pop the last N entries off history (no-op if N >= history.size).
@@ -547,5 +562,53 @@ class Engine {
                                             ::common_chat_templates_inputs & in,
                                             const std::string & requested,
                                             std::map<std::string, std::string> & effort_remap);
+
+// True for the tags easyai's reasoning / tool-call parsers look for in the
+// generated text (<think>, </think>, <thinking>, </thinking>, <tool_call>,
+// </tool_call>). Some GGUFs (Qwen4, 2026-12-19) type them as CONTROL tokens,
+// which common_token_to_piece(special=false) renders as "" — the reasoning
+// then never closes and tool calls vanish. The Engine renders the CONTROL
+// tokens whose text passes this check with special=true; every other
+// control token stays hidden. Exposed so it is testable without a model.
+bool renders_control_piece(const std::string & text);
+
+// easyai's rope_freq_scale (INI key, --rope-scale, Engine::rope_freq_scale)
+// is a context-EXTENSION factor, like llama.cpp's --rope-scale: 4 stretches
+// a 128K-trained model to 512K.  llama.cpp stores the inverse in
+// llama_context_params::rope_freq_scale (factor = 1 / freq_scale).  This
+// is that conversion: factor <= 0 -> 0 (model default), else 1 / factor.
+float rope_freq_scale_from_factor(float factor);
+
+// Prompt cache helpers (2026-12-19). Length of the common prefix of two
+// token sequences (llama_token is int32_t).
+std::size_t common_prefix_len(const std::vector<std::int32_t> & a,
+                              const std::vector<std::int32_t> & b);
+// Index of the checkpoint with the largest token count <= n (counts <= 0
+// ignored), or -1 — the state a recurrent model can roll back to.
+int best_checkpoint_at_or_below(const std::vector<int> & ns, int n);
+
+// Streaming helper: removes every <tool_call>...</tool_call> span from
+// visible content, cuts an unclosed <tool_call> to the end, and holds back
+// a tail that is a prefix of "<tool_call>".  Templates without a tool-call
+// parser rule (Qwen4) stream the call markup as content; the calls reach
+// the client as easyai.tool_call events instead.  Applied to every partial
+// parse it keeps content monotonic (nothing shown is later taken back).
+void hide_tool_call_markup(std::string & content);
+
+// Gemma 4 (2026-12-19): llama.cpp's PEG chat parsers match special tokens
+// (<|turn>, <|channel>, <channel|>, <|tool_call>, ...) by TOKEN ID, not by
+// text. A parser input built from text alone (common_chat_input(text))
+// carries no ids, so those rules never match: the whole reply, generation
+// prompt included, lands in content, reasoning stays empty and tool calls
+// are never recognised. chat_parse_input() gives the parser the ids it
+// needs: every occurrence of a special piece (longest match) carries that
+// piece's id, and every other UTF-8 codepoint carries a neutral id that is
+// not special, so each special spans exactly its own text. With no
+// specials (no vocab) it is plain common_chat_input(text).
+::common_chat_input chat_parse_input(const std::string & text,
+                                     const ::common_peg_tokens & specials);
+// common_chat_parser_params for `p`: its PEG arena, and its generation
+// prompt passed through chat_parse_input() with the arena's specials.
+::common_chat_parser_params chat_parser_params(const ::common_chat_params & p);
 
 }  // namespace easyai

@@ -16,6 +16,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -25,6 +26,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -863,6 +865,78 @@ static bool is_effort_rejection(const std::string & what) {
 // to the nearest level the template accepts when it throws an
 // effort-related exception. Unrelated exceptions propagate untouched.
 // Declared in engine.hpp so the ladder can be exercised without a model.
+bool renders_control_piece(const std::string & text) {
+    static const char * const tags[] = {
+        "<think>", "</think>", "<thinking>", "</thinking>", "<tool_call>", "</tool_call>",
+    };
+    for (const char * t : tags) if (text == t) return true;
+    return false;
+}
+
+void hide_tool_call_markup(std::string & content) {
+    static const std::string open_tag  = "<tool_call>";
+    static const std::string close_tag = "</tool_call>";
+    size_t pos = 0;
+    while ((pos = content.find(open_tag, pos)) != std::string::npos) {
+        const size_t end = content.find(close_tag, pos + open_tag.size());
+        if (end == std::string::npos) { content.erase(pos); return; }
+        content.erase(pos, end + close_tag.size() - pos);
+    }
+    // Hold back a tail that may still grow into "<tool_call>", so a
+    // streamed "<tool_c" is never shown and then taken back.
+    const size_t lt = content.rfind('<');
+    if (lt != std::string::npos && content.size() - lt < open_tag.size() &&
+            open_tag.compare(0, content.size() - lt, content, lt, std::string::npos) == 0)
+        content.erase(lt);
+}
+
+common_chat_input chat_parse_input(const std::string & text, const common_peg_tokens & specials) {
+    if (specials.ids.empty()) return common_chat_input(text);
+
+    // Distinct piece lengths per first byte, longest first: at each
+    // position only those lengths are looked up in specials.ids.
+    std::vector<std::size_t> lens[256];
+    for (const auto & kv : specials.ids) {
+        if (kv.first.empty()) continue;
+        auto & v = lens[(unsigned char) kv.first[0]];
+        if (std::find(v.begin(), v.end(), kv.first.size()) == v.end()) v.push_back(kv.first.size());
+    }
+    for (auto & v : lens) std::sort(v.begin(), v.end(), std::greater<std::size_t>());
+
+    // The neutral id: the lowest id that is not a special token.
+    llama_token plain = 0;
+    while (specials.tokens.count(plain)) ++plain;
+
+    common_chat_input out;
+    out.text.reserve(text.size());
+    out.tokens.reserve(text.size());
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char c = (unsigned char) text[i];
+        std::size_t n = 0;
+        llama_token id = plain;
+        for (std::size_t len : lens[c]) {
+            if (i + len > text.size()) continue;
+            auto it = specials.ids.find(text.substr(i, len));
+            if (it != specials.ids.end()) { n = len; id = it->second; break; }
+        }
+        if (n == 0) {   // one UTF-8 codepoint (a stray continuation byte alone)
+            n = 1;
+            while (i + n < text.size() && n < 4 && ((unsigned char) text[i + n] & 0xC0) == 0x80 && c >= 0xC0) ++n;
+        }
+        out.append(text.substr(i, n), id);
+        i += n;
+    }
+    return out;
+}
+
+common_chat_parser_params chat_parser_params(const common_chat_params & p) {
+    common_chat_parser_params pp(p);
+    pp.parser = p.parser;
+    pp.generation_prompt = chat_parse_input(p.generation_prompt, p.parser.tokens());
+    return pp;
+}
+
 common_chat_params apply_reasoning_effort(const common_chat_templates * templates,
                                           common_chat_templates_inputs & in,
                                           const std::string & requested,
@@ -916,6 +990,13 @@ struct Engine::Impl {
     common_init_result_ptr      init;
     common_chat_templates_ptr   templates;
     common_sampler            * sampler = nullptr;
+    // CONTROL tokens rendered with special=true (renders_control_piece);
+    // rebuilt on every load
+    std::unordered_set<llama_token> special_pieces;
+
+    std::string token_piece(llama_token id) const {
+        return common_token_to_piece(ctx(), id, special_pieces.count(id) != 0);
+    }
 
     // ------ speculative decoding (see Engine::spec_type) ------------------
     // MTP: the draft model is the SAME as the target — we open a second
@@ -937,6 +1018,24 @@ struct Engine::Impl {
     // Kept in lockstep with n_past: generate() assigns the full prompt,
     // the spec loop appends each accepted token.
     llama_tokens                spec_prompt;
+
+    // ---- prompt cache across requests (2026-12-19) --------------------
+    // kv_tokens: the tokens at positions [0, size) of seq 0 that are known
+    // (every prompt token fed, every generated token decoded). The KV may
+    // hold more cells than this after a failed step; reuse_prefix() only
+    // trusts the shared prefix. A recurrent / hybrid model (Mamba, Qwen
+    // Next / qwen4exp) cannot roll its state back, so prompt_ckpts keep the
+    // recurrent part of the state (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) at a
+    // few prompt positions; the attention KV is trimmed with seq_rm as usual.
+    struct PromptCkpt {
+        int                       n_tokens = 0;
+        std::vector<std::uint8_t> tgt, dft;
+    };
+    std::vector<llama_token>    kv_tokens;
+    std::vector<PromptCkpt>     prompt_ckpts;
+    bool                        recurrent_mem = false;   // set by load()
+    int                         n_swa         = 0;       // set by load()
+    static constexpr std::size_t kMaxPromptCkpts = 3;
 
     // Model load mode — upstream folded use_mmap/use_mlock into the
     // single llama_load_mode enum. We keep the two booleans the public
@@ -1111,6 +1210,97 @@ struct Engine::Impl {
     }
 
 
+    // Drop the whole prompt cache: KV of target and draft, known tokens,
+    // checkpoints.
+    void kv_reset() {
+        if (ctx())  llama_memory_clear(llama_get_memory(ctx()), true);
+        if (ctx_dft) llama_memory_clear(llama_get_memory(ctx_dft), true);
+        kv_tokens.clear();
+        prompt_ckpts.clear();
+    }
+
+    // Save the recurrent part of seq 0 (target, and the draft context when
+    // speculating) as the state after the first n tokens. Only for
+    // recurrent / hybrid memory; the caller guarantees the KV holds
+    // exactly kv_tokens[0, n).
+    void save_prompt_ckpt(int n) {
+        if (!recurrent_mem || n <= 0) return;
+        PromptCkpt c;
+        c.n_tokens = n;
+        const std::size_t sz = llama_state_seq_get_size_ext(ctx(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (sz == 0) return;
+        c.tgt.resize(sz);
+        if (llama_state_seq_get_data_ext(ctx(), c.tgt.data(), sz, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != sz) return;
+        if (spec_active && ctx_dft) {
+            const std::size_t dz = llama_state_seq_get_size_ext(ctx_dft, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (dz > 0) {
+                c.dft.resize(dz);
+                if (llama_state_seq_get_data_ext(ctx_dft, c.dft.data(), dz, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != dz) return;
+            }
+        }
+        for (auto it = prompt_ckpts.begin(); it != prompt_ckpts.end(); )
+            it = (it->n_tokens == n) ? prompt_ckpts.erase(it) : it + 1;
+        while (prompt_ckpts.size() >= kMaxPromptCkpts) prompt_ckpts.erase(prompt_ckpts.begin());
+        prompt_ckpts.push_back(std::move(c));
+        if (verbose) easyai::log::write("[easyai] prompt cache: checkpoint at %d tokens (%.1f MiB)\n",
+                                        n, (prompt_ckpts.back().tgt.size() + prompt_ckpts.back().dft.size()) / 1048576.0);
+    }
+
+    // Make seq 0 hold exactly all[0, n) for the largest n this cache can
+    // give (always leaving at least one token to evaluate, for the logits)
+    // and return n. Everything the cache cannot vouch for is dropped.
+    int reuse_prefix(const std::vector<llama_token> & all) {
+        llama_memory_t mem = llama_get_memory(ctx());
+        const int n_kv = llama_memory_seq_pos_max(mem, 0) + 1;
+        const int n_keep_max = std::min<int>((int) all.size() - 1, n_kv);
+        int n = (int) easyai::common_prefix_len(all, kv_tokens);
+        n = std::min(n, n_keep_max);
+        if (n <= 0) { kv_reset(); return 0; }
+
+        if (recurrent_mem) {
+            // The recurrent state sits after the LAST evaluated cell: usable
+            // as is only when every cell is part of the shared prefix.
+            const bool state_at_n = (n == n_kv && (int) kv_tokens.size() >= n_kv);
+            if (!state_at_n) {
+                std::vector<int> ns;
+                for (const auto & c : prompt_ckpts) ns.push_back(c.n_tokens);
+                const int bi = easyai::best_checkpoint_at_or_below(ns, n);
+                if (bi < 0) { kv_reset(); return 0; }
+                const PromptCkpt * best = &prompt_ckpts[bi];
+                if (llama_state_seq_set_data_ext(ctx(), best->tgt.data(), best->tgt.size(), 0,
+                                                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != best->tgt.size()) {
+                    kv_reset(); return 0;
+                }
+                if (!best->dft.empty() && ctx_dft &&
+                    llama_state_seq_set_data_ext(ctx_dft, best->dft.data(), best->dft.size(), 0,
+                                                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != best->dft.size()) {
+                    kv_reset(); return 0;
+                }
+                n = best->n_tokens;
+            }
+        } else if (n_swa > 0) {
+            // a sliding window keeps only the last n_swa cells: the first
+            // re-evaluated token needs the window before it
+            const llama_pos pos_min = llama_memory_seq_pos_min(mem, 0);
+            if (pos_min >= std::max(0, n - n_swa + 2)) { kv_reset(); return 0; }
+        }
+        if (!llama_memory_seq_rm(mem, 0, n, -1)) { kv_reset(); return 0; }
+        if (spec_active && ctx_dft &&
+            !llama_memory_seq_rm(llama_get_memory(ctx_dft), 0, n, -1)) { kv_reset(); return 0; }
+        kv_tokens.assign(all.begin(), all.begin() + n);
+        for (auto it = prompt_ckpts.begin(); it != prompt_ckpts.end(); )
+            it = (it->n_tokens > n) ? prompt_ckpts.erase(it) : it + 1;
+        return n;
+    }
+
+    // Trim the draft context (MTP / draft-simple) to the target's first
+    // n_past cells; call before feeding a prompt to both.
+    void sync_draft_ctx(int n_past) {
+        if (!spec_active || !ctx_dft) return;
+        if (n_past <= 0) llama_memory_clear(llama_get_memory(ctx_dft), true);
+        else             llama_memory_seq_rm(llama_get_memory(ctx_dft), /*seq=*/0, n_past, /*p1=*/-1);
+    }
+
     bool feed_prompt(const std::string & prompt, int & n_past_inout) {
         // Tokenize and decode the new prompt span past whatever is already
         // in the KV cache (n_past tokens for sequence 0).
@@ -1120,6 +1310,14 @@ struct Engine::Impl {
                             /*parse_special=*/true);
 
         if (toks.empty()) return true;
+
+        // The draft context (MTP / draft-simple) must hold exactly the
+        // target's first n_past cells before the prompt is fed to it too.
+        // Every path that clears or trims the target KV (a new chat, a
+        // prefix-cache reuse) left ctx_dft as it was, so the next feed hit
+        // its old cells: "llama_process(ctx_dft) head=0 failed rc=-1
+        // (pos=0)" on the second request (2026-12-19, Qwen4 draft-mtp).
+        sync_draft_ctx(n_past_inout);
 
         const int n_ctx = llama_n_ctx(ctx());
         if (n_past_inout + (int) toks.size() > n_ctx) {
@@ -1221,7 +1419,7 @@ struct Engine::Impl {
             // Emit `last_id` to the caller. We do this BEFORE adding it
             // to the next batch so streaming sees tokens as they're
             // accepted, not buffered.
-            std::string piece = common_token_to_piece(ctx(), last_id, /*special=*/false);
+            std::string piece = token_piece(last_id);
             raw += piece;
             if (on_token) on_token(piece);
             ++generated;
@@ -1345,6 +1543,8 @@ struct Engine::Impl {
             spec_prompt.push_back(last_id);
             spec_prompt.insert(spec_prompt.end(),
                                accepted.begin(), accepted.end() - 1);
+            kv_tokens.push_back(last_id);
+            kv_tokens.insert(kv_tokens.end(), accepted.begin(), accepted.end() - 1);
 
             // --- 6. Emit accepted draft tokens (skip index 0 which is
             //         the new sample — we emit it next iter as last_id). --
@@ -1357,7 +1557,7 @@ struct Engine::Impl {
                     // EOG mid-draft → emit nothing past it and stop.
                     return raw;
                 }
-                std::string p = common_token_to_piece(ctx(), id, /*special=*/false);
+                std::string p = token_piece(id);
                 raw += p;
                 if (on_token) on_token(p);
                 ++generated;
@@ -1405,7 +1605,7 @@ struct Engine::Impl {
 
             if (llama_vocab_is_eog(vocab, id)) break;
 
-            std::string piece = common_token_to_piece(ctx(), id, /*special=*/false);
+            std::string piece = token_piece(id);
             raw += piece;
             if (on_token) on_token(piece);
 
@@ -1423,6 +1623,7 @@ struct Engine::Impl {
                 break;
             }
             ++n_past_inout;
+            kv_tokens.push_back(id);
         }
         return raw;
     }
@@ -1432,13 +1633,14 @@ struct Engine::Impl {
     // chat_params.parser is the PEG arena built with the template (reasoning
     // and tool-call rules included); copy it into the parser params.
     common_chat_msg parse_assistant(const std::string & raw, const common_chat_params & p) {
-        common_chat_parser_params pp(p);
-        pp.parser = p.parser;
+        // Token-aware input: the PEG rules match special tokens by id
+        // (chat_parse_input, Gemma 4 2026-12-19).
+        const common_chat_parser_params pp = chat_parser_params(p);
         // 1) Try the official parser first.
         common_chat_msg msg;
         bool parser_threw = false;
         try {
-            msg = common_chat_parse(common_chat_input(raw), /*is_partial=*/false, pp);
+            msg = common_chat_parse(chat_parse_input(raw, pp.parser.tokens()), /*is_partial=*/false, pp);
         } catch (const std::exception & e) {
             const size_t tail = std::min<size_t>(600, raw.size());
             std::fprintf(stderr,
@@ -1465,7 +1667,17 @@ struct Engine::Impl {
         //     as reasoning_content_delta from the partial parses that DID
         //     succeed, and again as content_delta from the last-resort
         //     fallback that re-emits the engine's final text).
-        if (parser_threw && msg.reasoning_content.empty()) {
+        //     Also when the parser did NOT throw but is content-only for this
+        //     template (Qwen4, 2026-12-19: the whole <think>…</think> block
+        //     came back as content): split a leading <think> block, or a
+        //     bare "</think>" left by a template that prefills the opener.
+        auto leading_think = [](const std::string & c) {
+            size_t i = 0;
+            while (i < c.size() && std::isspace((unsigned char) c[i])) ++i;
+            if (c.compare(i, 7, "<think>") == 0) return c.find("</think>") != std::string::npos;
+            return c.find("<think>") == std::string::npos && c.find("</think>") != std::string::npos;
+        };
+        if ((parser_threw || leading_think(msg.content)) && msg.reasoning_content.empty()) {
             std::string r = extract_think_block(msg.content);
             if (!r.empty()) {
                 msg.reasoning_content = std::move(r);
@@ -1984,8 +2196,26 @@ Engine & Engine::rope_scaling(const std::string & type) {
     return *this;
 }
 
-Engine & Engine::rope_freq_scale(float scale) {
-    p_->params.rope_freq_scale = scale;
+std::size_t common_prefix_len(const std::vector<std::int32_t> & a, const std::vector<std::int32_t> & b) {
+    const std::size_t m = std::min(a.size(), b.size());
+    std::size_t i = 0;
+    while (i < m && a[i] == b[i]) ++i;
+    return i;
+}
+
+int best_checkpoint_at_or_below(const std::vector<int> & ns, int n) {
+    int best = -1;
+    for (int i = 0; i < (int) ns.size(); ++i)
+        if (ns[i] > 0 && ns[i] <= n && (best < 0 || ns[i] > ns[best])) best = i;
+    return best;
+}
+
+float rope_freq_scale_from_factor(float factor) {
+    return factor > 0.0f ? 1.0f / factor : 0.0f;
+}
+
+Engine & Engine::rope_freq_scale(float factor) {
+    p_->params.rope_freq_scale = rope_freq_scale_from_factor(factor);
     return *this;
 }
 
@@ -2050,6 +2280,19 @@ Engine & Engine::on_prompt_eval(PromptEvalCallback cb) {
 }
 Engine & Engine::on_prompt_progress(PromptProgressCallback cb) {
     p_->on_prompt_progress = std::move(cb); return *this;
+}
+Engine & Engine::clear_callbacks() {
+    p_->on_token            = nullptr;
+    p_->on_tool             = nullptr;
+    p_->on_hop_reset        = nullptr;
+    p_->on_incomplete_retry = nullptr;
+    p_->on_prompt_eval      = nullptr;
+    p_->on_prompt_progress  = nullptr;
+    return *this;
+}
+bool Engine::has_callbacks() const {
+    return p_->on_token || p_->on_tool || p_->on_hop_reset || p_->on_incomplete_retry ||
+           p_->on_prompt_eval || p_->on_prompt_progress;
 }
 
 bool Engine::load() {
@@ -2200,6 +2443,26 @@ bool Engine::load() {
         easyai::log::write("%s", line);
     }
 
+    p_->special_pieces.clear();
+    {
+        const llama_vocab * vocab = llama_model_get_vocab(p_->init->model());
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+        std::string kept;
+        for (llama_token t = 0; t < n_vocab; ++t) {
+            if (!(llama_vocab_get_attr(vocab, t) & LLAMA_TOKEN_ATTR_CONTROL)) continue;
+            if (llama_vocab_is_eog(vocab, t)) continue;
+            const char * txt = llama_vocab_get_text(vocab, t);
+            if (txt && renders_control_piece(txt)) {
+                p_->special_pieces.insert(t);
+                kept += kept.empty() ? "" : " ";
+                kept += txt;
+            }
+        }
+        if (!kept.empty()) {
+            easyai::log::write("[easyai] control tokens rendered as text: %s\n", kept.c_str());
+        }
+    }
+
     p_->sampler = common_sampler_init(p_->init->model(), p_->params.sampling);
     if (!p_->sampler) {
         p_->last_error = "failed to initialize sampler";
@@ -2223,6 +2486,17 @@ bool Engine::load() {
         p_->history.push_back({ "system", p_->system_prompt, {}, {}, "", "", "" });
     }
 
+    // Prompt cache across requests: how this model's memory can roll back.
+    p_->kv_tokens.clear();
+    p_->prompt_ckpts.clear();
+    p_->recurrent_mem = llama_model_is_recurrent(p_->init->model()) ||
+                        llama_model_is_hybrid(p_->init->model());
+    p_->n_swa = p_->params.swa_full ? 0 : llama_model_n_swa(p_->init->model());
+    easyai::log::write("[easyai] prompt cache: on (%s)\n",
+                       p_->recurrent_mem ? "recurrent state checkpoints + KV prefix"
+                       : p_->n_swa > 0   ? "KV prefix, sliding window"
+                                         : "KV prefix");
+
     // ---- speculative decoding init ---------------------------------------
     // Only MTP is wired through the decode loop today. ngram-* and
     // draft-simple set their type in params but the engine still runs
@@ -2230,7 +2504,28 @@ bool Engine::load() {
     // memory pre-emptively, so the cost is just a few extra MB.
     if (!p_->params.speculative.types.empty()) {
         const auto t0 = p_->params.speculative.types.front();
-        if (t0 == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+        // A model without MTP layers (Qwen3.8 Flash Next, 2026-12-19: an
+        // [ENGINE] or profile draft-mtp reached it through a /models
+        // swap) loads autoregressive with a warning instead of failing.
+        auto mtp_layers = [&]() -> long {
+            char arch[64] = {0}, val[32] = {0};
+            if (llama_model_meta_val_str(p_->init->model(), "general.architecture", arch, sizeof arch) <= 0) return -1;
+            const std::string key = std::string(arch) + ".nextn_predict_layers";
+            if (llama_model_meta_val_str(p_->init->model(), key.c_str(), val, sizeof val) <= 0) return 0;
+            return std::strtol(val, nullptr, 10);
+        };
+        auto drop_spec = [&](const char * why) {
+            easyai::log::error("[easyai] warning: spec_type=draft-mtp ignored — %s; "
+                               "running autoregressive\n", why);
+            if (p_->ctx_dft) { llama_free(p_->ctx_dft); p_->ctx_dft = nullptr; }
+            p_->params.speculative.types.clear();
+            p_->params.speculative.draft.ctx_tgt = nullptr;
+            p_->params.speculative.draft.ctx_dft = nullptr;
+        };
+        if (t0 == COMMON_SPECULATIVE_TYPE_DRAFT_MTP && mtp_layers() == 0) {
+            drop_spec("the model has no MTP head (no nextn_predict_layers)");
+        }
+        else if (t0 == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
             // Build a SECOND llama_context against the SAME target model
             // with ctx_type=MTP. The MTP heads in the model produce draft
             // tokens here; the original context verifies them. This is
@@ -2246,39 +2541,29 @@ bool Engine::load() {
             cparams_mtp.n_rs_seq = 0;
             p_->ctx_dft = llama_init_from_model(p_->init->model(), cparams_mtp);
             if (!p_->ctx_dft) {
-                p_->last_error =
-                    "spec_type=draft-mtp: failed to create MTP draft "
-                    "context — the model probably wasn't trained with "
-                    "MTP heads (try a Qwen3.5/3.6, DeepSeek V3, or "
-                    "MimoVL build, OR remove --spec-type to run "
-                    "autoregressive)";
-                easyai::log::error("[easyai] Engine::load: %s",
-                                   p_->last_error.c_str());
-                return false;
+                drop_spec("could not create the MTP draft context");
+            } else {
+                // common_speculative_init's MTP enable check is
+                //   has_mtp = (types & MTP) && params.draft.ctx_dft != nullptr
+                // — it REQUIRES both context pointers to be wired into
+                // params BEFORE the init call. Without this, init logs
+                // "no implementations specified" and returns null. See
+                // tools/server/server-context.cpp:799-800 for the same
+                // assignment in llama-server.
+                p_->params.speculative.draft.ctx_tgt = p_->init->context();
+                p_->params.speculative.draft.ctx_dft = p_->ctx_dft;
+                p_->spec.reset(common_speculative_init(p_->params.speculative,
+                                                       /*n_seq=*/1));
+                if (!p_->spec) {
+                    drop_spec("common_speculative_init failed");
+                } else {
+                    p_->spec_mtp    = true;
+                    p_->spec_active = true;
+                    easyai::log::error(
+                        "[easyai] speculative MTP enabled (n_max=%d)\n",
+                        (int) p_->params.speculative.draft.n_max);
+                }
             }
-            // common_speculative_init's MTP enable check is
-            //   has_mtp = (types & MTP) && params.draft.ctx_dft != nullptr
-            // — it REQUIRES both context pointers to be wired into
-            // params BEFORE the init call. Without this, init logs
-            // "no implementations specified" and returns null. See
-            // tools/server/server-context.cpp:799-800 for the same
-            // assignment in llama-server.
-            p_->params.speculative.draft.ctx_tgt = p_->init->context();
-            p_->params.speculative.draft.ctx_dft = p_->ctx_dft;
-            p_->spec.reset(common_speculative_init(p_->params.speculative,
-                                                   /*n_seq=*/1));
-            if (!p_->spec) {
-                p_->last_error =
-                    "spec_type=draft-mtp: common_speculative_init failed";
-                easyai::log::error("[easyai] Engine::load: %s",
-                                   p_->last_error.c_str());
-                return false;
-            }
-            p_->spec_mtp    = true;
-            p_->spec_active = true;
-            easyai::log::error(
-                "[easyai] speculative MTP enabled (n_max=%d)\n",
-                (int) p_->params.speculative.draft.n_max);
         }
         else if (t0 == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE) {
             if (!p_->params.speculative.has_dft()) {
@@ -2410,12 +2695,12 @@ void Engine::reset() {
     if (!p_->system_prompt.empty()) {
         p_->history.push_back({ "system", p_->system_prompt, {}, {}, "", "", "" });
     }
-    if (p_->ctx())     llama_memory_clear(llama_get_memory(p_->ctx()), true);
+    p_->kv_reset();
     if (p_->sampler)   common_sampler_reset(p_->sampler);
 }
 
 void Engine::clear_kv() {
-    if (p_->ctx())   llama_memory_clear(llama_get_memory(p_->ctx()), true);
+    p_->kv_reset();
     if (p_->sampler) common_sampler_reset(p_->sampler);
 }
 
@@ -2440,25 +2725,24 @@ std::string Engine::generate() {
 
     auto chat_p = p_->render(/*add_generation_prompt=*/true);
 
-    // Compute how many KV tokens are already cached so we only feed the new
-    // tail. Sequence 0 is what we use; pos_max+1 is the next empty position.
-    int n_past = llama_memory_seq_pos_max(llama_get_memory(p_->ctx()), 0) + 1;
-    if (n_past < 0) n_past = 0;
-
-    // For simplicity we re-render from scratch and feed whatever isn't yet
-    // in cache. Tokenize the *full* rendered prompt and skip the prefix that
-    // matches the existing KV. (Simple safe approach: tokenize all, decode
-    // only the suffix beyond n_past.)
+    // Prompt cache across requests (2026-12-19): reuse the longest prefix
+    // the KV (or, for a recurrent / hybrid model, a checkpoint) shares with
+    // the freshly rendered prompt, and feed only the rest.
     const llama_vocab * vocab = llama_model_get_vocab(p_->init->model());
     std::vector<llama_token> all =
-        common_tokenize(vocab, chat_p.prompt.str(), /*add_special=*/n_past == 0,
+        common_tokenize(vocab, chat_p.prompt.str(), /*add_special=*/true,
                         /*parse_special=*/true);
+    if (all.empty()) { p_->last_error = "empty prompt"; return {}; }
+    int n_past = p_->reuse_prefix(all);
 
-    if ((int) all.size() < n_past) {
-        // History was rolled back (reset/edit); restart from scratch.
-        llama_memory_clear(llama_get_memory(p_->ctx()), true);
-        n_past = 0;
-    }
+    // Recurrent / hybrid: checkpoint the state before the last prompt
+    // token. The next request (the server re-sends the history byte-exact)
+    // and a tool-call hop of this one share the prompt up to there; the
+    // split costs a one-token step, where a split mid-prompt would cost a
+    // whole extra pass over a paged MoE's experts.
+    std::vector<int> ckpt_at;
+    if (p_->recurrent_mem && (int) all.size() - 1 > n_past)
+        ckpt_at.push_back((int) all.size() - 1);
     std::vector<llama_token> tail(all.begin() + n_past, all.end());
     const int n_cached_at_start = n_past;
     const int n_to_eval         = (int) tail.size();
@@ -2473,14 +2757,29 @@ std::string Engine::generate() {
         const int n_batch = p_->params.n_batch > 0 ? p_->params.n_batch : 512;
         const auto t_eval0 = std::chrono::steady_clock::now();
         int processed = 0;
-        for (size_t i = 0; i < tail.size(); i += n_batch) {
+        std::size_t next_ckpt = 0;
+        for (size_t i = 0; i < tail.size(); ) {
             int n = std::min<int>(n_batch, tail.size() - i);
+            // stop the chunk at the next checkpoint position; save the
+            // checkpoint when a chunk starts there
+            while (next_ckpt < ckpt_at.size() && ckpt_at[next_ckpt] < n_past) ++next_ckpt;
+            if (next_ckpt < ckpt_at.size()) {
+                if (ckpt_at[next_ckpt] == n_past) {
+                    p_->save_prompt_ckpt(n_past);
+                    ++next_ckpt;
+                }
+                if (next_ckpt < ckpt_at.size() && ckpt_at[next_ckpt] < n_past + n)
+                    n = ckpt_at[next_ckpt] - n_past;
+            }
             common_batch b = common_batch_get_one(p_->ctx(), tail.data() + i, n);
             const int32_t rc = llama_process(p_->ctx(), LLAMA_PROCESS_TYPE_DECODE, b.get());
             if (rc != 0) {
                 p_->last_error = describe_decode_failure("while feeding the prompt", rc);
+                p_->kv_reset();
                 return {};
             }
+            p_->kv_tokens.insert(p_->kv_tokens.end(), tail.begin() + i, tail.begin() + i + n);
+            i += n;
             // Speculative decoding: the draft side (MTP's ctx_dft, the
             // draft-simple model) must see the same prompt batches so
             // its KV stays in lockstep with the target before the first
@@ -2488,6 +2787,7 @@ std::string Engine::generate() {
             if (p_->spec_active &&
                 !common_speculative_process(p_->spec.get(), b)) {
                 p_->last_error = "common_speculative_process failed feeding prompt";
+                p_->kv_reset();
                 return {};
             }
             n_past    += n;
@@ -2671,7 +2971,7 @@ std::string Engine::chat_continue() {
                     thought_retries, kMaxThoughtRetries,
                     "model produced reasoning but no visible reply (thought-only)");
             }
-            llama_memory_clear(llama_get_memory(p_->ctx()), true);
+            p_->kv_reset();
             if (p_->on_hop_reset) p_->on_hop_reset();
             continue;
         }
@@ -2833,7 +3133,7 @@ std::string Engine::chat_continue() {
                     "the final answer.",
                     {}, {}, "", "", ""
                 });
-                llama_memory_clear(llama_get_memory(p_->ctx()), true);
+                p_->kv_reset();
                 if (p_->on_hop_reset) p_->on_hop_reset();
                 final_text.clear();
                 continue;
@@ -3037,21 +3337,11 @@ Engine & Engine::push_message(std::string role,
 }
 
 void Engine::clear_history() {
+    // The KV cache is kept (2026-12-19): the next generate() reuses the
+    // prefix it shares with the new prompt (system + tools + earlier turns)
+    // and drops the rest, so a new request no longer re-reads the whole
+    // conversation. clear_kv() / reset() still empty it.
     p_->history.clear();
-    if (p_->ctx()) {
-        try {
-            llama_memory_clear(llama_get_memory(p_->ctx()), true);
-        } catch (const std::exception & e) {
-            fprintf(stderr,
-                "[easyai] WARNING: GPU error during KV cache clear: %s "
-                "(device may be lost — the server will restart)\n",
-                e.what());
-        } catch (...) {
-            fprintf(stderr,
-                "[easyai] WARNING: unknown error during KV cache clear "
-                "(device may be lost — the server will restart)\n");
-        }
-    }
     if (p_->sampler) common_sampler_reset(p_->sampler);
 }
 

@@ -244,6 +244,7 @@ whisper_ref="0c7be696371069e0baa2515ed7aa08d5a5473aa6"    # 2026-10-12; --whispe
 install_prefix="/usr"
 backend="auto"                                # auto|vulkan|cuda|hip|cpu
 gtt_gb=29                                     # AMD iGPU GTT (only used by RDNA2/iGPU)
+gtt_explicit=0                                # 1 = --gtt given: may lower an existing limit
 jobs="$(nproc 2>/dev/null || echo 4)"
 
 do_install=1                                  # apt-get install deps
@@ -549,7 +550,7 @@ while [[ $# -gt 0 ]]; do
         --whisper-ref)      whisper_ref="$2"; shift 2 ;;
         --prefix)           install_prefix="$2"; shift 2 ;;
         --backend)          backend="$2"; shift 2 ;;
-        --gtt)              gtt_gb="$2"; shift 2 ;;
+        --gtt)              gtt_gb="$2"; gtt_explicit=1; shift 2 ;;
         -j|--jobs)          jobs="$2"; shift 2 ;;
         --no-install)       do_install=0; shift ;;
         --no-build)         do_build=0; shift ;;
@@ -840,6 +841,117 @@ verify_sha256() {
     die "sha256 MISMATCH for $what — file removed (download tampered or truncated; rerun to retry)
     expected $want
     got      ${got:-<unreadable>}"
+}
+
+# qwen4_profile: the [MODEL_Qwen4] block — written into a new INI by the
+# INI template below and appended to an existing one by --upgrade
+# (ini_add_qwen4_profile). One copy, so both stay identical.
+qwen4_profile() {
+    cat <<'QWEN4_PROFILE'
+# Qwen4 family (qwen4exp: hybrid recurrent/attention MoE, MTP head,
+# native 1M context) — added 2026-12-19, spec.md "Qwen4 model profile".
+#   * rope_scaling = none: Qwen4 is trained for 1,048,576 tokens, so the
+#     [ENGINE] YaRN stretch must not apply (none also forces the RoPE
+#     frequency scale to 1).
+#   * spec_type = draft-mtp: the GGUF's own multi-token-prediction head
+#     drafts 2 tokens per step (≈1.2-1.45x decode, measured on CPU).
+#   * reasoning_effort = high: the template knows xhigh | high | low | off;
+#     high is its default, xhigh thinks much longer.
+#   * sampling = the GGUF's general.sampling defaults (temp 1.0, top_p 0.95,
+#     top_k 20) + presence_penalty 1.5 as the anti-loop net.
+[MODEL_Qwen4]
+alias            = Qwen4+
+flash_attn       = on
+cache_type_k     = q8_0
+cache_type_v     = q8_0
+mlock            = on
+no_mmap          = on
+split_mode       = none
+context          = 524288
+rope_scaling     = none
+rope_freq_scale  = 1.0
+spec_type        = draft-mtp
+spec_draft_n_max = 2
+reasoning_effort = high
+temperature      = 1.0
+top_p            = 0.95
+top_k            = 20
+min_p            = 0.0
+repeat_penalty   = 1.0
+presence_penalty = 1.5
+frequency_penalty = 0.05
+max_tokens       = 32768
+QWEN4_PROFILE
+}
+
+# ini_add_qwen4_profile <ini>: append the [MODEL_Qwen4] block when the INI
+# has no [MODEL_Qwen4] section (any case); never touches an existing one.
+# Prints "MODEL_Qwen4" when it added it. Pure file I/O (tests run it on a
+# temp file); the caller runs it under sudo.
+ini_add_qwen4_profile() {
+    local f="$1"
+    grep -qiE '^[[:space:]]*\[MODEL_Qwen4\][[:space:]]*$' "$f" && return 0
+    { printf '\n'; qwen4_profile; } >> "$f" || return 1
+    echo "MODEL_Qwen4"
+}
+
+# qwen38_profile: the [MODEL_Qwen3.8] block — same pattern as
+# qwen4_profile (template + --upgrade via ini_add_qwen38_profile).
+qwen38_profile() {
+    cat <<'QWEN38_PROFILE'
+# Qwen3.8 Flash Next (qwen4exp preview: MoE with 512 experts, 10 active,
+# no MTP head, native 256K context) — added 2026-12-19, spec.md
+# "Qwen3.8 model profile".
+#   * memory_mode = auto: the IQ4_XS quant is ~87 GiB, more than an 85 GiB
+#     GTT, so auto pages the routed experts from the mmap'd GGUF (attention,
+#     shared experts and KV stay on the GPU); where it fits it loads on the
+#     GPU. mlock / no_mmap = off: paging needs the mmap, and pinning 87 GiB
+#     would starve the page cache that holds the hot experts.
+#   * expert_cache = auto: off on an iGPU (the CPU computes experts from
+#     the page cache, measured faster), the spare VRAM on a discrete GPU.
+#     Expert prefetch (MADV_WILLNEED of the routed experts) stays on.
+#   * rope_scaling = none, context = 262144: the native window.
+#   * spec_type = none: the GGUF has no MTP head and there is no draft model.
+#   * reasoning_effort = medium: the template knows xhigh (its default;
+#     high maps to it) | medium | low; at paged decode speed xhigh thinks
+#     for minutes.
+#   * sampling = the GGUF's general.sampling defaults (temp 1.0, top_p 0.95,
+#     top_k 20) + presence_penalty 1.5 as the anti-loop net.
+[MODEL_Qwen3.8]
+alias            = Qwen3.8+
+flash_attn       = on
+cache_type_k     = q8_0
+cache_type_v     = q8_0
+memory_mode      = auto
+expert_cache     = auto
+no_expert_prefetch = off
+mlock            = off
+no_mmap          = off
+split_mode       = none
+context          = 262144
+rope_scaling     = none
+rope_freq_scale  = 1.0
+spec_type        = none
+reasoning_effort = medium
+temperature      = 1.0
+top_p            = 0.95
+top_k            = 20
+min_p            = 0.0
+repeat_penalty   = 1.0
+presence_penalty = 1.5
+frequency_penalty = 0.05
+max_tokens       = 32768
+QWEN38_PROFILE
+}
+
+# ini_add_qwen38_profile <ini>: append [MODEL_Qwen3.8] when the INI has no
+# such section (any case); never touches an existing one. Prints
+# "MODEL_Qwen3.8" when it added it. The caller runs it under sudo.
+ini_add_qwen38_profile() {
+    local f="$1"
+    grep -qiE '^[[:space:]]*\[MODEL_Qwen3\.8\][[:space:]]*$' "$f" && return 0
+    { printf '\n'; qwen38_profile; } >> "$f" || return 1
+    echo "MODEL_Qwen3.8"
 }
 
 # ini_add_engine_keys <ini>: --upgrade keeps an existing easyai.ini, so the
@@ -1990,6 +2102,14 @@ RAG_README
         added_keys="$(sudo bash -c "$(declare -f ini_add_engine_keys); ini_add_engine_keys \"\$1\"" _ "$ini_file")" \
             || warn "could not add the new [ENGINE] keys to $ini_file (defaults still apply)"
         [[ -n "$added_keys" ]] && log "migrating $ini_file: added [ENGINE] $added_keys at their defaults (behaviour unchanged)"
+        # [MODEL_Qwen4] (2026-12-19) appears once in an INI that lacks it.
+        added_profile="$(sudo bash -c "$(declare -f qwen4_profile ini_add_qwen4_profile); ini_add_qwen4_profile \"\$1\"" _ "$ini_file")" \
+            || warn "could not add [MODEL_Qwen4] to $ini_file"
+        [[ -n "$added_profile" ]] && log "migrating $ini_file: added the [MODEL_Qwen4] profile (native 1M context, MTP speculation)"
+        # [MODEL_Qwen3.8] (2026-12-19) likewise.
+        added_profile="$(sudo bash -c "$(declare -f qwen38_profile ini_add_qwen38_profile); ini_add_qwen38_profile \"\$1\"" _ "$ini_file")" \
+            || warn "could not add [MODEL_Qwen3.8] to $ini_file"
+        [[ -n "$added_profile" ]] && log "migrating $ini_file: added the [MODEL_Qwen3.8] profile (native 256K context, paged MoE)"
     fi
     if [[ ! -f "$ini_file" || $do_force -eq 1 ]]; then
         if [[ -f "$ini_file" && $do_force -eq 1 ]]; then
@@ -2575,6 +2695,10 @@ cache_type_v     = q8_0
 #yarn_orig_ctx    = 131072
 reasoning        = off
 
+$(qwen4_profile)
+
+$(qwen38_profile)
+
 # Add your own profiles below. Examples:
 #
 #[MODEL_DeepSeek]
@@ -2819,6 +2943,20 @@ EOF
         ;;
 esac
 
+# gtt_target_pages <current> <requested> <explicit>: the ttm.pages_limit to
+# write. Without --gtt (explicit=0) an existing larger limit is kept: on
+# 2026-12-19 an --upgrade without --gtt lowered ai-pro's 85 GiB GTT to the
+# 29 GiB default and the iGPU could no longer hold the model (spec.md
+# "AMD iGPU GTT"). --gtt N always wins.
+gtt_target_pages() {
+    local current="$1" requested="$2" explicit="$3"
+    if [[ "$explicit" != 1 && "$current" =~ ^[0-9]+$ ]] && (( current > requested )); then
+        echo "$current"
+    else
+        echo "$requested"
+    fi
+}
+
 # ---------- AMD iGPU GTT kernel cmdline ------------------------------------
 # Only meaningful for RDNA2 iGPUs that need a large GTT to fit a model.
 if [[ $do_kernel -eq 1 && "$backend_resolved" == "vulkan" ]]; then
@@ -2827,7 +2965,10 @@ if [[ $do_kernel -eq 1 && "$backend_resolved" == "vulkan" ]]; then
         log "patching /etc/default/grub for ttm.pages_limit=$gtt_pages (GTT $gtt_gb GiB)"
         if grep -qE 'ttm\.pages_limit=' /etc/default/grub; then
             current=$(grep -oE 'ttm\.pages_limit=[0-9]+' /etc/default/grub | head -n1 | cut -d= -f2)
-            if [[ "$current" == "$gtt_pages" ]]; then
+            target=$(gtt_target_pages "$current" "$gtt_pages" "$gtt_explicit")
+            if [[ "$target" == "$current" && "$current" != "$gtt_pages" ]]; then
+                log "keeping ttm.pages_limit=$current (GTT $(( current / 262144 )) GiB) — larger than the default $gtt_gb GiB; pass --gtt N to change it"
+            elif [[ "$current" == "$gtt_pages" ]]; then
                 log "ttm.pages_limit=$gtt_pages already set in /etc/default/grub; nothing to do"
             else
                 log "updating ttm.pages_limit: $current → $gtt_pages (GTT $(( current / 262144 )) → $gtt_gb GiB)"

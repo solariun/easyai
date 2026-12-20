@@ -478,6 +478,8 @@ if (EASYAI_BUILD_TESTS)
     enable_testing()
     add_executable(easyai-test-reasoning-effort tests/test_reasoning_effort.cpp)
     target_link_libraries(easyai-test-reasoning-effort PRIVATE easyai llama-common)
+    target_compile_definitions(easyai-test-reasoning-effort PRIVATE
+        EASYAI_LLAMA_TEMPLATES="${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp/models/templates")
     add_test(NAME reasoning_effort COMMAND easyai-test-reasoning-effort)
     add_executable(easyai-test-paging tests/test_paging.cpp)
     target_link_libraries(easyai-test-paging PRIVATE easyai)

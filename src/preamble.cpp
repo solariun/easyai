@@ -49,6 +49,21 @@ std::string sanitize_for_prompt(const std::string & s, std::size_t cap) {
 
 }  // namespace
 
+std::string time_note() {
+    auto now = std::chrono::system_clock::now();
+    auto tt  = std::chrono::system_clock::to_time_t(now);
+    std::tm lt{};
+#if defined(_WIN32)
+    localtime_s(&lt, &tt);
+#else
+    localtime_r(&tt, &lt);
+#endif
+    char ts[64], tz[32];
+    std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M %z", &lt);
+    std::strftime(tz, sizeof(tz), "%Z", &lt);
+    return std::string("[current time: ") + ts + " (" + tz + ")]";
+}
+
 std::string build(const Options & opt) {
     std::ostringstream out;
 
@@ -86,12 +101,20 @@ std::string build(const Options & opt) {
         localtime_r(&tt, &lt);
 #endif
         char ts[64], tz[32];
-        std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S %z", &lt);
+        std::strftime(ts, sizeof(ts),
+                      opt.time_in_message ? "%Y-%m-%d (%A), UTC offset %z" : "%Y-%m-%d %H:%M:%S %z", &lt);
         std::strftime(tz, sizeof(tz), "%Z",                    &lt);
 
         out << "\n\n# AUTHORITATIVE DATE/TIME (do not ignore, do not "
-               "second-guess)\n"
-            << "Current date and time: " << ts << " (" << tz << ").\n"
+               "second-guess)\n";
+        if (opt.time_in_message)
+            out << "Current date: " << ts << " (" << tz << ").\n"
+                << "The exact current time is the \"[current time: …]\" line at "
+                   "the end of the user's latest message (added by the server, "
+                   "not typed by the user).\n";
+        else
+            out << "Current date and time: " << ts << " (" << tz << ").\n";
+        out
             << "Trust this over any training-data intuition about "
                "\"today\".\n"
             << "If the user mentions \"today\", \"now\", \"this year\" "

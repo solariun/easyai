@@ -216,7 +216,9 @@ order, fastest path first:
 1. **PEG parser** (llama.cpp's `common_chat_parse`).  Knows the
    model family (selected from the GGUF metadata at load time)
    and runs a grammar-driven parse.  Hits ~99 % of well-behaved
-   turns.
+   turns.  Its rules match special tokens (Gemma 4's `<|channel>`,
+   `<|tool_call>`) by token id, so easyai builds the input with
+   `easyai::chat_parse_input`, which gives each special piece its id.
 2. **Qwen recovery scanner** (`recover_qwen_tool_calls`).  For
    `<tool_call>{…}</tool_call>` blocks the PEG dropped because
    of an inner-brace edge case.
@@ -3041,7 +3043,9 @@ scaling lets the model extrapolate.  Three Engine setters control it:
 * **`rope_scaling(type)`** — `"none"` (default), `"linear"`, or
   `"yarn"`.  YaRN is the recommended method for large extensions
   (2x+).
-* **`rope_freq_scale(scale)`** — frequency scale factor.
+* **`rope_freq_scale(factor)`** — context-extension factor (2 = double the
+  trained window, 4 = 128K → 512K); easyai passes `1/factor` to llama.cpp,
+  the same as llama.cpp's own `--rope-scale`.
   `0.0` = model default.  Pass `2` to double the effective context.
 * **`yarn_orig_ctx(ctx)`** — YaRN original context length.
   `0` = use model default.  Set to the model's training context

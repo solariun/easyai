@@ -180,4 +180,61 @@ lt="$tmpd/latest"; mkdir -p "$lt"
 for c in pinned-\>latest latest-\>pin sub-\>remote sub-\>recorded clone+latest; do
     name="fetch_repo $c"; check grep -q "^$c 1$" "$lt/out"
 done
+# ---- AMD iGPU GTT: an upgrade without --gtt never lowers it (2026-12-19) ---
+eval "$(awk '/^gtt_target_pages\(\) \{/{p=1} p{print} p&&/^}/{exit}' "$script")"
+name="--gtt sets gtt_explicit";          check grep -q 'gtt_gb="\$2"; gtt_explicit=1;' "$script"
+name="grub patch uses gtt_target_pages"; check grep -q 'target=\$(gtt_target_pages "\$current" "\$gtt_pages" "\$gtt_explicit")' "$script"
+name="no --gtt keeps a larger GTT";      check test "$(gtt_target_pages 22282240 7602176 0)" = 22282240
+name="no --gtt raises a smaller GTT";    check test "$(gtt_target_pages 7340032 7602176 0)" = 7602176
+name="--gtt lowers when asked";          check test "$(gtt_target_pages 22282240 7602176 1)" = 7602176
+name="--gtt raises when asked";          check test "$(gtt_target_pages 7602176 22282240 1)" = 22282240
+name="unreadable current → requested";   check test "$(gtt_target_pages '' 7602176 0)" = 7602176
+# ---- [MODEL_Qwen4] profile: template + --upgrade migration (2026-12-19) ----
+eval "$(awk '/^qwen4_profile\(\) \{/{p=1} p{print} p&&/^}/{exit}' "$script")"
+eval "$(awk '/^ini_add_qwen4_profile\(\) \{/{p=1} p{print} p&&/^}/{exit}' "$script")"
+name="template writes qwen4_profile once"; check test "$(ini_template | grep -c '^\$(qwen4_profile)$')" = 1
+name="upgrade calls ini_add_qwen4_profile"; check grep -q 'declare -f qwen4_profile ini_add_qwen4_profile); ini_add_qwen4_profile' "$script"
+name="profile header";              check test "$(qwen4_profile | grep -c '^\[MODEL_Qwen4\]$')" = 1
+name="profile native ctx, no yarn"; check test "$(qwen4_profile | grep -cE '^rope_scaling *= *none$|^rope_freq_scale *= *1.0$')" = 2
+name="profile MTP";                 check test "$(qwen4_profile | grep -cE '^spec_type *= *draft-mtp$')" = 1
+name="profile effort the template knows"; check test "$(qwen4_profile | grep -cE '^reasoning_effort *= *(xhigh|high|low|off)$')" = 1
+name="profile has no backtick";     check test "$(qwen4_profile | grep -c '`')" = 0
+ex="$here/../resources/easyai.ini.example"
+awk '/^\[MODEL_Qwen4\]/{p=1} p&&/^$/{exit} p' "$ex" > "$tmpd/ex.q4"
+qwen4_profile | awk '/^\[MODEL_Qwen4\]/{p=1} p' > "$tmpd/sh.q4"
+name="example carries the same block"; check cmp -s "$tmpd/ex.q4" "$tmpd/sh.q4"
+printf '[SERVER]\nport = 80\n\n[MODEL_Qwen3.6]\ntemperature = 0.4\n' > "$tmpd/q.ini"
+out="$(ini_add_qwen4_profile "$tmpd/q.ini")"
+name="upgrade adds [MODEL_Qwen4]";  check test "$out" = "MODEL_Qwen4"
+name="added once";                  check test "$(grep -c '^\[MODEL_Qwen4\]$' "$tmpd/q.ini")" = 1
+name="other profile kept";          check grep -q '^temperature = 0.4$' "$tmpd/q.ini"
+cp "$tmpd/q.ini" "$tmpd/q2.ini"; out="$(ini_add_qwen4_profile "$tmpd/q.ini")"
+name="second upgrade adds nothing"; check test -z "$out"
+name="second upgrade same bytes";   check cmp -s "$tmpd/q.ini" "$tmpd/q2.ini"
+printf '[model_qwen4]\ntemperature = 0.7\n' > "$tmpd/r.ini"
+out="$(ini_add_qwen4_profile "$tmpd/r.ini")"
+name="operator profile (any case) untouched"; check test -z "$out"
+# ---- [MODEL_Qwen3.8] profile: template + --upgrade migration (2026-12-19) ----
+eval "$(awk '/^qwen38_profile\(\) \{/{p=1} p{print} p&&/^}/{exit}' "$script")"
+eval "$(awk '/^ini_add_qwen38_profile\(\) \{/{p=1} p{print} p&&/^}/{exit}' "$script")"
+name="template writes qwen38_profile once"; check test "$(ini_template | grep -c '^\$(qwen38_profile)$')" = 1
+name="upgrade calls ini_add_qwen38_profile"; check grep -q 'declare -f qwen38_profile ini_add_qwen38_profile); ini_add_qwen38_profile' "$script"
+name="q38 header";                  check test "$(qwen38_profile | grep -c '^\[MODEL_Qwen3\.8\]$')" = 1
+name="q38 native 256K, no yarn";    check test "$(qwen38_profile | grep -cE '^context *= *262144$|^rope_scaling *= *none$|^rope_freq_scale *= *1.0$')" = 3
+name="q38 no MTP (no head)";        check test "$(qwen38_profile | grep -cE '^spec_type *= *none$')" = 1
+name="q38 paging-friendly";         check test "$(qwen38_profile | grep -cE '^memory_mode *= *auto$|^mlock *= *off$|^no_mmap *= *off$|^expert_cache *= *auto$')" = 4
+name="q38 effort the template knows"; check test "$(qwen38_profile | grep -cE '^reasoning_effort *= *(xhigh|medium|low)$')" = 1
+name="q38 has no backtick";         check test "$(qwen38_profile | grep -c '`')" = 0
+awk '/^\[MODEL_Qwen3\.8\]/{p=1} p&&/^$/{exit} p' "$ex" > "$tmpd/ex.q38"
+qwen38_profile | awk '/^\[MODEL_Qwen3\.8\]/{p=1} p' > "$tmpd/sh.q38"
+name="example carries the same q38 block"; check cmp -s "$tmpd/ex.q38" "$tmpd/sh.q38"
+out="$(ini_add_qwen38_profile "$tmpd/q.ini")"
+name="upgrade adds [MODEL_Qwen3.8]"; check test "$out" = "MODEL_Qwen3.8"
+name="q38 added once, Qwen4 kept";  check test "$(grep -cE '^\[MODEL_Qwen3\.8\]$|^\[MODEL_Qwen4\]$' "$tmpd/q.ini")" = 2
+cp "$tmpd/q.ini" "$tmpd/q3.ini"; out="$(ini_add_qwen38_profile "$tmpd/q.ini")"
+name="second q38 upgrade adds nothing"; check test -z "$out"
+name="second q38 upgrade same bytes";   check cmp -s "$tmpd/q.ini" "$tmpd/q3.ini"
+printf '[model_qwen3.8]\ntemperature = 0.7\n' > "$tmpd/r38.ini"
+out="$(ini_add_qwen38_profile "$tmpd/r38.ini")"
+name="operator q38 profile untouched"; check test -z "$out"
 exit $fail

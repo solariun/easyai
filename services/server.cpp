@@ -93,6 +93,8 @@ constexpr std::string_view kBrandSvg = R"SVG(<svg xmlns="http://www.w3.org/2000/
 )SVG";
 
 #include <algorithm>
+#include <functional>
+#include <deque>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -1512,6 +1514,14 @@ static easyai::Tool make_stub_tool(const std::string & name,
 // ============================================================================
 struct ServerCtx {
     easyai::Engine             engine;
+    // Set by main(): replaces `engine` with one configured for another model
+    // (its own [MODEL_*] profile) and loads it. Caller holds engine_mu.
+    std::function<bool(const std::string & path, std::string & err)> swap_model;
+    // Time line appended to each user message, keyed by the message text:
+    // when the client resends that message as history the SAME line is
+    // re-attached, so the rendered prompt is a byte-exact prefix of the
+    // previous one and the prompt cache reuses it. Bounded (oldest first).
+    std::deque<std::pair<std::string, std::string>> time_notes;
     std::mutex                 engine_mu;       // protects every engine_* call
     std::vector<easyai::Tool>  default_tools;   // copied into engine per request
     std::string                default_system;
@@ -1596,6 +1606,8 @@ struct ServerCtx {
     // a request so we start from a known state.
     // ---------------------------------------------------------------------
     void reset_engine_defaults() {
+        // No callback from an earlier request survives into this one.
+        engine.clear_callbacks();
         engine.clear_history();
         engine.system(default_system);
         engine.set_sampling(def_temperature, def_top_p, def_top_k, def_min_p);
@@ -1960,10 +1972,11 @@ static std::string build_authoritative_preamble(const ServerCtx & ctx,
         /* cite_sources     = */ inject_datetime || !memory_root.empty(),
         /* has_memory       = */ false,            // derived from memory_root
         /* visual_ui        = */ true,             // web UI renders svg/mermaid
+        /* time_in_message  = */ true,             // keeps the system prompt cacheable
     });
 }
 
-static void prepare_engine_for_request(ServerCtx & ctx, const ChatRequest & req) {
+static void prepare_engine_for_request(ServerCtx & ctx, ChatRequest & req) {
     if (req.client_tools) {
         ctx.engine.clear_tools();
         for (const auto & t : req.tools_blob) {
@@ -2086,6 +2099,26 @@ static void prepare_engine_for_request(ServerCtx & ctx, const ChatRequest & req)
             return m.role == "assistant";
         });
 
+    // The exact time rides at the end of the newest user message (the
+    // system preamble states only the date): the system prompt then stays
+    // byte-identical between requests and the prompt cache reuses it.
+    if (inject_dt) {
+        auto find_note = [&](const std::string & text) -> const std::string * {
+            for (auto it = ctx.time_notes.rbegin(); it != ctx.time_notes.rend(); ++it)
+                if (it->first == text) return &it->second;
+            return nullptr;
+        };
+        for (auto & m : hist_minus_last)
+            if (m.role == "user")
+                if (const std::string * n = find_note(m.content)) m.content += "\n\n" + *n;
+        if (!req.last_is_tool && !req.last_user.empty()) {
+            const std::string note = easyai::preamble::time_note();
+            ctx.time_notes.emplace_back(req.last_user, note);
+            while (ctx.time_notes.size() > 256) ctx.time_notes.pop_front();
+            req.last_user += "\n\n" + note;
+        }
+    }
+
     std::string addendum;
     // ALWAYS build the authoritative preamble — it now carries the
     // unbreakable CRITICAL THINKING block that must ride on top of any
@@ -2094,9 +2127,11 @@ static void prepare_engine_for_request(ServerCtx & ctx, const ChatRequest & req)
     // opt flags here are unchanged), so only the always-on block is new
     // when neither is active.
     addendum += build_authoritative_preamble(ctx, inject_dt, mem_root);
-    if (first_user_turn) {
-        addendum += easyai::preamble::build_session_info(ctx.engine.tools());
-    }
+    // Every turn, not only the first (2026-12-19): with the prompt cache a
+    // repeated block costs nothing, while dropping it after turn 1 changed
+    // the system prompt and forced the whole conversation to be re-read.
+    (void) first_user_turn;
+    addendum += easyai::preamble::build_session_info(ctx.engine.tools());
 
     // Find the LAST system message in the client-supplied history.
     // (Most clients put it at index 0, but we walk backwards to be
@@ -2251,6 +2286,15 @@ static void handle_chat_stream(ServerCtx & ctx,
     res.set_chunked_content_provider("text/event-stream",
         [&ctx, req_state](size_t /*offset*/, httplib::DataSink & sink) -> bool {
             std::lock_guard<std::mutex> lock(ctx.engine_mu);
+            // The callbacks installed below capture this lambda's locals
+            // and `sink` by reference: drop them on every way out, still
+            // under engine_mu, so no later request calls into a finished
+            // stream (2026-12-19 SIGSEGV, spec.md "Engine callbacks end
+            // with the request").
+            struct CallbackGuard {
+                easyai::Engine & e;
+                ~CallbackGuard() { e.clear_callbacks(); }
+            } callback_guard{ctx.engine};
 
             ctx.reset_engine_defaults();
             prepare_engine_for_request(ctx, *req_state);
@@ -2347,10 +2391,14 @@ static void handle_chat_stream(ServerCtx & ctx,
             }
             // The PEG arena carries the template's reasoning and tool-call
             // rules; an empty arena makes common_chat_parse content-only.
-            common_chat_parser_params parser_params(chat_p);
-            parser_params.parser = chat_p.parser;
+            // chat_parser_params also gives the generation prompt the
+            // special-token ids the PEG rules match on (Gemma 4).
+            const common_chat_parser_params parser_params = easyai::chat_parser_params(chat_p);
 
             std::string accumulated;
+            // accumulated as parser input, built one piece at a time
+            // (pieces are whole tokens, so a special piece arrives whole).
+            common_chat_input accumulated_in;
             common_chat_msg prev_msg;
             prev_msg.role = "assistant";
             const bool drop_thinking = ctx.no_think;
@@ -2438,9 +2486,10 @@ static void handle_chat_stream(ServerCtx & ctx,
 
             ctx.engine.on_token([&](const std::string & piece) {
                 accumulated += piece;
+                accumulated_in.append(easyai::chat_parse_input(piece, parser_params.parser.tokens()));
                 common_chat_msg new_msg;
                 try {
-                    new_msg = common_chat_parse(common_chat_input(accumulated),
+                    new_msg = common_chat_parse(accumulated_in,
                                                 /*is_partial=*/true,
                                                 parser_params);
                 } catch (const std::exception &) {
@@ -2449,6 +2498,7 @@ static void handle_chat_stream(ServerCtx & ctx,
                 }
                 new_msg.role = "assistant";
                 extract_think_into_reasoning(new_msg);
+                easyai::hide_tool_call_markup(new_msg.content);
                 std::vector<common_chat_msg_diff> diffs;
                 try {
                     diffs = common_chat_msg_diff::compute_diffs(prev_msg, new_msg);
@@ -2570,6 +2620,7 @@ static void handle_chat_stream(ServerCtx & ctx,
 
                 // Reset incremental-parse state for the next iteration.
                 accumulated.clear();
+                accumulated_in = common_chat_input();
                 prev_msg = common_chat_msg{};
                 prev_msg.role = "assistant";
             });
@@ -2582,6 +2633,7 @@ static void handle_chat_stream(ServerCtx & ctx,
             // the discarded turn's reasoning.
             ctx.engine.on_hop_reset([&]() {
                 accumulated.clear();
+                accumulated_in = common_chat_input();
                 prev_msg = common_chat_msg{};
                 prev_msg.role = "assistant";
             });
@@ -2849,11 +2901,12 @@ static void handle_chat_stream(ServerCtx & ctx,
             // Final non-partial parse to flush any reasoning/content the
             // partial parses may have held back due to incomplete tags.
             try {
-                auto final_msg = common_chat_parse(common_chat_input(accumulated),
+                auto final_msg = common_chat_parse(accumulated_in,
                                                    /*is_partial=*/false,
                                                    parser_params);
                 final_msg.role = "assistant";
                 extract_think_into_reasoning(final_msg);
+                easyai::hide_tool_call_markup(final_msg.content);
                 auto diffs = common_chat_msg_diff::compute_diffs(prev_msg, final_msg);
                 for (const auto & d : diffs) emit_diff(d);
             } catch (...) { /* best-effort drain */ }
@@ -3995,7 +4048,7 @@ static bool set_model_symlink(const std::string & link_path, const std::string &
         "  numa             --numa <strategy>         distribute|isolate|numactl|mirror.\n"
         "  split_mode       -sm, --split-mode <m>     none|layer|row (multi-GPU split).\n"
         "  rope_scaling     --rope-scaling <type>     none|linear|yarn.\n"
-        "  rope_freq_scale  --rope-scale <f>          RoPE frequency scale.\n"
+        "  rope_freq_scale  --rope-scale <f>          RoPE context-extension factor (4 = 128K->512K).\n"
         "  yarn_orig_ctx    --yarn-orig-ctx <n>       YaRN original context (0=model default).\n"
         "\n"
         "[ENGINE]  KV cache\n"
@@ -4621,6 +4674,142 @@ static std::string apply_model_overrides(const easyai::config::Ini & ini,
         f.set(a, v);
     }
     return section;
+}
+
+// Resolve the [MODEL_<pattern>] profile for a.model_path (symlinks followed,
+// so ai.gguf -> Qwen4-….gguf matches [MODEL_Qwen4]) and overlay it; a
+// matched profile's `alias` replaces the [SERVER] alias unless --alias was
+// given. Used at startup and by every /models hot-swap.
+static std::string resolve_model_profile(const easyai::config::Ini & ini, ServerArgs & args) {
+    std::string mn = args.model_path;
+    char resolved[PATH_MAX];
+    if (realpath(mn.c_str(), resolved)) mn = resolved;
+    auto slash = mn.find_last_of("/\\");
+    if (slash != std::string::npos) mn = mn.substr(slash + 1);
+    auto dot = mn.find_last_of('.');
+    if (dot != std::string::npos) mn = mn.substr(0, dot);
+    args.matched_profile = apply_model_overrides(ini, args, mn);
+    if (!args.matched_profile.empty() && !args.cli_set.count("alias")) {
+        std::string ma = ini.get(args.matched_profile, "alias");
+        std::size_t comma = ma.find(',');           // single name; tolerate a list
+        if (comma != std::string::npos) ma = ma.substr(0, comma);
+        std::size_t b = ma.find_first_not_of(" \t");
+        std::size_t e = ma.find_last_not_of(" \t");
+        if (b != std::string::npos) ma = ma.substr(b, e - b + 1);
+        else                        ma.clear();
+        if (!ma.empty()) args.alias = ma;
+    }
+    return args.matched_profile;
+}
+
+// Normalise a reasoning_effort value: "" for model default, else the
+// lowercased level. False for an unknown word.
+static bool normalise_reasoning_effort(const std::string & in, std::string & out) {
+    std::string re = in;
+    for (auto & c : re) c = (char) std::tolower((unsigned char) c);
+    const bool is_default = re.empty() || re == "auto" || re == "none" ||
+                            re == "default" || re == "model";
+    const bool is_level   = re == "low" || re == "medium" || re == "high" ||
+                            re == "xhigh" || re == "max" || re == "minimal";
+    if (!is_default && !is_level) return false;
+    out = is_default ? std::string() : re;
+    return true;
+}
+
+// The sampling baseline: the preset named by args.preset, then explicit
+// temperature / top_p / top_k / min_p (INI, profile or CLI) on top.
+static easyai::Preset sampling_baseline(const ServerArgs & args) {
+    easyai::Preset base = *easyai::find_preset("auto");
+    if (const easyai::Preset * pp = easyai::find_preset(args.preset)) base = *pp;
+    if (args.temperature >= 0) base.temperature = args.temperature;
+    if (args.top_p       >= 0) base.top_p       = args.top_p;
+    if (args.top_k       >= 0) base.top_k       = args.top_k;
+    if (args.min_p       >= 0) base.min_p       = args.min_p;
+    return base;
+}
+
+// Every engine knob that comes from ServerArgs, on a freshly constructed
+// Engine (setters only run for non-default values, so a reused engine would
+// keep the previous model's settings). Startup and /models hot-swaps share
+// it, so a swapped-in model gets exactly the settings a restart would give.
+static bool configure_engine(easyai::Engine & eng, const ServerArgs & args,
+                             const std::string & system_prompt,
+                             const std::vector<easyai::Tool> & tools,
+                             const easyai::Preset & sampling,
+                             const std::string & reasoning_effort,
+                             std::string & err) {
+    eng.model(args.model_path).context(args.n_ctx).gpu_layers(args.ngl)
+       .system(system_prompt).verbose(args.verbose);
+    eng.max_tool_hops(99999);
+    eng.parallel_tool_calls(true);
+    eng.retry_on_incomplete(true);
+    eng.max_incomplete_retries(args.max_incomplete_retries);
+    eng.reasoning_effort(reasoning_effort);
+    if (args.n_threads > 0)     eng.threads(args.n_threads);
+    if (args.threads_batch > 0) eng.threads_batch(args.threads_batch);
+    if (args.n_batch   > 0)  eng.batch  (args.n_batch);
+    if (args.seed      > 0)  eng.seed   (args.seed);
+    if (args.max_tokens >= 0) eng.max_tokens(args.max_tokens);
+    if (args.repeat_penalty > 0) eng.repeat_penalty(args.repeat_penalty);
+    if (args.presence_penalty > -2.0f) eng.presence_penalty(args.presence_penalty);
+    if (args.frequency_penalty > -2.0f) eng.frequency_penalty(args.frequency_penalty);
+    if (!args.cache_type_k.empty()) eng.cache_type_k(args.cache_type_k);
+    if (!args.cache_type_v.empty()) eng.cache_type_v(args.cache_type_v);
+    if (args.no_kv_offload)  eng.no_kv_offload(true);
+    if (args.kv_unified)     eng.kv_unified(true);
+    if (!args.spec_type.empty())         eng.spec_type(args.spec_type);
+    if (args.spec_draft_n_max > 0)     eng.spec_draft_n_max(args.spec_draft_n_max);
+    if (!args.spec_draft_model.empty()) eng.spec_draft_model(args.spec_draft_model);
+    if (!args.chat_template_file.empty()) eng.chat_template_file(args.chat_template_file);
+    if (!args.reasoning_format.empty()) {
+        // The setter records an unknown name in last_error.
+        eng.reasoning_format(args.reasoning_format);
+        if (!eng.last_error().empty()) {
+            err = eng.last_error() +
+                  "\n                accepted values: none, auto, deepseek, deepseek-legacy";
+            return false;
+        }
+    }
+    if (args.flash_attn)     eng.flash_attn(true);
+    if (args.mlock)          eng.use_mlock(true);
+    if (args.no_mmap)        eng.use_mmap(false);
+    {
+        // models larger than memory: auto|gpu|paged + GPU hot-expert cache
+        const std::string before = eng.last_error();
+        eng.memory_mode(args.memory_mode);
+        if (eng.last_error() != before) { err = eng.last_error(); return false; }
+        long long mb = -1;
+        std::string ec = args.expert_cache;
+        for (auto & ch : ec) ch = (char) std::tolower((unsigned char) ch);
+        if (ec.empty() || ec == "auto") mb = -1;
+        else if (ec == "off" || ec == "0" || ec == "none" || ec == "false") mb = 0;
+        else {
+            char * end = nullptr;
+            mb = std::strtoll(ec.c_str(), &end, 10);
+            if (!end || *end != '\0' || mb <= 0) {
+                err = "expert_cache: '" + args.expert_cache + "' is not auto, off or a size in MiB";
+                return false;
+            }
+        }
+        eng.expert_cache_mb(mb);
+        eng.expert_prefetch(!args.no_expert_prefetch);
+    }
+    if (!args.numa.empty())       eng.numa(args.numa);
+    if (!args.split_mode.empty()) eng.split_mode(args.split_mode);
+    if (!args.rope_scaling.empty()) eng.rope_scaling(args.rope_scaling);
+    if (args.rope_freq_scale > 0.0f && args.rope_freq_scale < 1.0f)
+        std::fprintf(stderr,
+            "[easyai-server] warning: rope_freq_scale = %.4g is below 1, which SHRINKS the "
+            "context window.  It is an extension factor (4 = 128K->512K, like llama.cpp's "
+            "--rope-scale); for the inverse write %.4g.\n",
+            args.rope_freq_scale, 1.0f / args.rope_freq_scale);
+    if (args.rope_freq_scale != 0.0f) eng.rope_freq_scale(args.rope_freq_scale);
+    if (args.yarn_orig_ctx > 0)   eng.yarn_orig_ctx(args.yarn_orig_ctx);
+    if (!args.reasoning)     eng.enable_thinking(false);
+    for (const auto & ov : args.kv_overrides) eng.add_kv_override(ov);
+    for (const auto & t : tools) eng.add_tool(t);
+    eng.set_sampling(sampling.temperature, sampling.top_p, sampling.top_k, sampling.min_p);
+    return true;
 }
 
 // Graceful shutdown — flag set by SIGINT/SIGTERM, polled by main loop.
@@ -5857,6 +6046,7 @@ int main(int argc, char ** argv) {
     // for use below (MCP auth user table) and for any future code that
     // needs to introspect a non-flag-mapped section.
     easyai::config::Ini ini_config;
+    ServerArgs base_args;
     {
         std::string ini_err;
         ini_config = easyai::config::load_ini_file(args.config_path, ini_err);
@@ -5869,36 +6059,11 @@ int main(int argc, char ** argv) {
 
         // Per-model overrides: find the best-matching [MODEL_<pattern>]
         // section for the resolved model name and overlay its ENGINE keys.
-        // Resolve symlinks first so ai.gguf → Qwen3-Coder-Next-Q6_K_M.gguf
-        // matches [MODEL_Qwen3-Coder-Next] instead of [MODEL_ai].
-        // Precedence: CLI > MODEL_ > ENGINE > hardcoded.
-        {
-            std::string mn = args.model_path;
-            char resolved[PATH_MAX];
-            if (realpath(mn.c_str(), resolved)) mn = resolved;
-            auto slash = mn.find_last_of("/\\");
-            if (slash != std::string::npos) mn = mn.substr(slash + 1);
-            auto dot = mn.find_last_of('.');
-            if (dot != std::string::npos) mn = mn.substr(0, dot);
-            args.matched_profile = apply_model_overrides(ini_config, args, mn);
-
-            // A matched [MODEL_*] profile may carry `alias = <name>` — the
-            // public model-id this model advertises via /v1/models, the
-            // webui badge, and chat responses. It OVERRIDES the [SERVER]
-            // alias so swapping the loaded model swaps the session name
-            // automatically. An explicit CLI --alias still wins (it is the
-            // operator's per-run override; INI is config).
-            if (!args.matched_profile.empty() && !args.cli_set.count("alias")) {
-                std::string ma = ini_config.get(args.matched_profile, "alias");
-                std::size_t comma = ma.find(',');           // single name; tolerate a list
-                if (comma != std::string::npos) ma = ma.substr(0, comma);
-                std::size_t b = ma.find_first_not_of(" \t");
-                std::size_t e = ma.find_last_not_of(" \t");
-                if (b != std::string::npos) ma = ma.substr(b, e - b + 1);
-                else                        ma.clear();
-                if (!ma.empty()) args.alias = ma;
-            }
-        }
+        // Precedence: CLI > MODEL_ > ENGINE > hardcoded. base_args (INI +
+        // CLI, no profile) is kept so a /models hot-swap resolves the new
+        // model's profile from the same starting point.
+        base_args = args;
+        resolve_model_profile(ini_config, args);
     }
 
     // -------- [ASSISTANT]: the INI section, then the --assistant-<key> flags --
@@ -5991,13 +6156,7 @@ int main(int argc, char ** argv) {
         // Fallback baseline matches args.preset's default ("auto") so an
         // unknown preset name still lands somewhere sensible without
         // diverging from the documented default.
-        easyai::Preset base = *easyai::find_preset("auto");
-        if (const easyai::Preset * pp = easyai::find_preset(args.preset)) base = *pp;
-        if (args.temperature >= 0) base.temperature = args.temperature;
-        if (args.top_p       >= 0) base.top_p       = args.top_p;
-        if (args.top_k       >= 0) base.top_k       = args.top_k;
-        if (args.min_p       >= 0) base.min_p       = args.min_p;
-        ctx->apply_preset(base);
+        ctx->apply_preset(sampling_baseline(args));
     }
 
     // Default toolbelt — opt-out via --no-local-tools.
@@ -6259,22 +6418,18 @@ int main(int argc, char ** argv) {
     // cap.  Lift the engine's hop limit unconditionally; we still get
     // bounded behaviour from the model itself ending its turn and from
     // the per-hop retry budgets inside chat_continue.
-    ctx->engine.max_tool_hops(99999);
     // Independent lookups in ONE turn: the engine runs every tool call the
     // model emits (capped at 10, see Engine::parallel_tool_calls) and the
     // chat template is told the model may batch them.
-    ctx->engine.parallel_tool_calls(true);
     // retry-on-incomplete defaults ON in libeasyai but be explicit here:
     // the webui relies on chat_continue's announce-pattern retry to
     // recover from "Let me search…" / "I'll look that up…" turns the
     // model never finishes.  Setting it here makes the contract visible
     // in the server's startup config (see banner below).
-    ctx->engine.retry_on_incomplete(true);
     // Operator-tunable retry budget — see ServerArgs::max_incomplete_retries.
     // Default 10 is a sane floor for weak / 1-bit quants; bump higher
     // (--max-incomplete-retries 20) if your model frequently announces
     // without acting, drop to 0 to disable the retry loop entirely.
-    ctx->engine.max_incomplete_retries(args.max_incomplete_retries);
 
     // -------- production knobs / auth --------------------------------------
     ctx->api_key  = args.api_key;
@@ -6326,21 +6481,15 @@ int main(int argc, char ** argv) {
         // body). "auto"/"none"/"default"/"model"/"" all mean model default.
         // Resolved BEFORE the webui HTML is built below: the effort chip
         // bakes ctx->default_reasoning_effort into its injected script.
-        std::string re = args.reasoning_effort;
-        for (auto & c : re) c = (char) std::tolower((unsigned char) c);
-        const bool is_default = re.empty() || re == "auto" || re == "none" ||
-                                re == "default" || re == "model";
-        const bool is_level   = re == "low" || re == "medium" || re == "high" ||
-                                re == "xhigh" || re == "max" || re == "minimal";
-        if (!is_default && !is_level) {
+        std::string re;
+        if (!normalise_reasoning_effort(args.reasoning_effort, re)) {
             std::fprintf(stderr,
                 "[easyai-server] unknown reasoning effort: %s\n"
                 "                accepted values: auto, low, medium, high, xhigh, max, minimal\n",
                 args.reasoning_effort.c_str());
             return 1;
         }
-        ctx->default_reasoning_effort = is_default ? std::string() : re;
-        ctx->engine.reasoning_effort(ctx->default_reasoning_effort);
+        ctx->default_reasoning_effort = re;
     }
 
     // ----- webui rebrand: build the served HTML once and load any custom
@@ -8528,78 +8677,47 @@ int main(int argc, char ** argv) {
     }
 
     // -------- configure & load engine ------------------------------------
-    ctx->engine.model      (args.model_path)
-               .context    (args.n_ctx)
-               .gpu_layers (args.ngl)
-               .system     (default_system)
-               .verbose    (args.verbose);
-    if (args.n_threads > 0)     ctx->engine.threads(args.n_threads);
-    if (args.threads_batch > 0) ctx->engine.threads_batch(args.threads_batch);
-    if (args.n_batch   > 0)  ctx->engine.batch  (args.n_batch);
-    if (args.seed      > 0)  ctx->engine.seed   (args.seed);
-    if (args.max_tokens >= 0) ctx->engine.max_tokens(args.max_tokens);
-    if (args.repeat_penalty > 0) ctx->engine.repeat_penalty(args.repeat_penalty);
-    if (args.presence_penalty > -2.0f) ctx->engine.presence_penalty(args.presence_penalty);
-    if (args.frequency_penalty > -2.0f) ctx->engine.frequency_penalty(args.frequency_penalty);
-    if (!args.cache_type_k.empty()) ctx->engine.cache_type_k(args.cache_type_k);
-    if (!args.cache_type_v.empty()) ctx->engine.cache_type_v(args.cache_type_v);
-    if (args.no_kv_offload)  ctx->engine.no_kv_offload(true);
-    if (args.kv_unified)     ctx->engine.kv_unified(true);
-    if (!args.spec_type.empty())         ctx->engine.spec_type(args.spec_type);
-    if (args.spec_draft_n_max > 0)     ctx->engine.spec_draft_n_max(args.spec_draft_n_max);
-    if (!args.spec_draft_model.empty()) ctx->engine.spec_draft_model(args.spec_draft_model);
-    if (!args.chat_template_file.empty()) ctx->engine.chat_template_file(args.chat_template_file);
-    if (!args.reasoning_format.empty()) {
-        ctx->engine.reasoning_format(args.reasoning_format);
-        // The setter catches the unknown-name throw from common_reasoning_
-        // format_from_name and records last_error. Surface it here so a typo
-        // like --reasoning-format deepseak aborts startup instead of
-        // silently falling back to the default.
-        if (!ctx->engine.last_error().empty()) {
-            std::fprintf(stderr, "[easyai-server] %s\n"
-                                 "                accepted values: none, auto, deepseek, deepseek-legacy\n",
-                         ctx->engine.last_error().c_str());
-            return 1;
-        }
-    }
-    if (args.flash_attn)     ctx->engine.flash_attn(true);
-    if (args.mlock)          ctx->engine.use_mlock(true);
-    if (args.no_mmap)        ctx->engine.use_mmap(false);
     {
-        // models larger than memory: auto|gpu|paged + GPU hot-expert cache
-        const std::string before = ctx->engine.last_error();
-        ctx->engine.memory_mode(args.memory_mode);
-        if (ctx->engine.last_error() != before) {
-            std::fprintf(stderr, "[easyai-server] %s\n", ctx->engine.last_error().c_str());
+        std::string cfg_err;
+        if (!configure_engine(ctx->engine, args, default_system, ctx->default_tools,
+                              ctx->default_preset, ctx->default_reasoning_effort, cfg_err)) {
+            std::fprintf(stderr, "[easyai-server] %s\n", cfg_err.c_str());
             return 1;
         }
-        long long mb = -1;
-        std::string ec = args.expert_cache;
-        for (auto & ch : ec) ch = (char) std::tolower((unsigned char) ch);
-        if (ec.empty() || ec == "auto") mb = -1;
-        else if (ec == "off" || ec == "0" || ec == "none" || ec == "false") mb = 0;
-        else {
-            char * end = nullptr;
-            mb = std::strtoll(ec.c_str(), &end, 10);
-            if (!end || *end != '\0' || mb <= 0) {
-                std::fprintf(stderr, "[easyai-server] expert_cache: '%s' is not auto, off or a size in MiB\n",
-                             args.expert_cache.c_str());
-                return 1;
-            }
-        }
-        ctx->engine.expert_cache_mb(mb);
-        ctx->engine.expert_prefetch(!args.no_expert_prefetch);
     }
-    if (!args.numa.empty())       ctx->engine.numa(args.numa);
-    if (!args.split_mode.empty()) ctx->engine.split_mode(args.split_mode);
-    if (!args.rope_scaling.empty()) ctx->engine.rope_scaling(args.rope_scaling);
-    if (args.rope_freq_scale != 0.0f) ctx->engine.rope_freq_scale(args.rope_freq_scale);
-    if (args.yarn_orig_ctx > 0)   ctx->engine.yarn_orig_ctx(args.yarn_orig_ctx);
-    if (!args.reasoning)     ctx->engine.enable_thinking(false);
-    for (const auto & ov : args.kv_overrides) ctx->engine.add_kv_override(ov);
-    for (const auto & t : ctx->default_tools) ctx->engine.add_tool(t);
-    ctx->engine.set_sampling(ctx->def_temperature, ctx->def_top_p,
-                             ctx->def_top_k, ctx->def_min_p);
+    // /models hot-swap: a fresh Engine configured from base_args + the NEW
+    // model's [MODEL_*] profile, exactly as a restart would (2026-12-19: a
+    // swap to Qwen3.8 kept [MODEL_Qwen4]'s draft-mtp and failed). The old
+    // engine is destroyed first so both models are never resident at once.
+    ctx->swap_model = [ctx_raw = ctx.get(), base_args, ini_config, default_system]
+                      (const std::string & target, std::string & err) -> bool {
+        ServerArgs a = base_args;
+        a.model_path = target;
+        resolve_model_profile(ini_config, a);
+        std::string re;
+        if (!normalise_reasoning_effort(a.reasoning_effort, re)) re.clear();
+        const easyai::Preset sampling = sampling_baseline(a);
+        ctx_raw->engine = easyai::Engine();
+        if (!configure_engine(ctx_raw->engine, a, default_system, ctx_raw->default_tools,
+                              sampling, re, err)) return false;
+        if (!ctx_raw->engine.load()) { err = ctx_raw->engine.last_error(); return false; }
+        ctx_raw->apply_preset(sampling);
+        ctx_raw->default_reasoning_effort = re;
+        ctx_raw->no_think = a.no_think;
+        std::string id = a.alias;
+        if (id.empty()) {
+            id = ctx_raw->engine.model_path();
+            auto slash = id.find_last_of("/\\"); if (slash != std::string::npos) id = id.substr(slash + 1);
+            auto dot = id.find_last_of('.');     if (dot != std::string::npos) id = id.substr(0, dot);
+        }
+        if (!id.empty()) ctx_raw->model_id = id;
+        std::fprintf(stderr, "[easyai-server] hot-swap profile=%s  ctx=%d  spec=%s  memory=%s  effort=%s\n",
+                     a.matched_profile.empty() ? "(none)" : a.matched_profile.c_str(),
+                     ctx_raw->engine.n_ctx(), a.spec_type.empty() ? "none" : a.spec_type.c_str(),
+                     a.memory_mode.empty() ? "auto" : a.memory_mode.c_str(),
+                     re.empty() ? "model default" : re.c_str());
+        return true;
+    };
 
     // A failed load is NOT fatal: the server comes up without a model so the
     // operator can open /models and download, run or slink one. Every
@@ -8664,7 +8782,7 @@ int main(int argc, char ** argv) {
         "                profile=%s\n"
         "                sampling: temp=%.2f  top_p=%.2f  top_k=%d  min_p=%.2f\n"
         "                penalties: repeat=%.2f  presence=%.2f  frequency=%.2f\n"
-        "                rope: scaling=%s  freq_scale=%.2f  yarn_orig_ctx=%d\n"
+        "                rope: scaling=%s  factor=%.2f (llama freq_scale=%.4f)  yarn_orig_ctx=%d\n"
         "                compute: ngl=%d  flash_attn=%s  mlock=%s  no_mmap=%s  split_mode=%s\n"
         "                memory: mode=%s  gpu_expert_cache=%s  expert_prefetch=%s\n"
         "                        %s\n"
@@ -8684,7 +8802,8 @@ int main(int argc, char ** argv) {
         args.presence_penalty > -2.0f ? args.presence_penalty : 0.0f,
         args.frequency_penalty > -2.0f ? args.frequency_penalty : 0.0f,
         args.rope_scaling.empty() ? "default" : args.rope_scaling.c_str(),
-        args.rope_freq_scale, args.yarn_orig_ctx,
+        args.rope_freq_scale, easyai::rope_freq_scale_from_factor(args.rope_freq_scale),
+        args.yarn_orig_ctx,
         args.ngl, args.flash_attn ? "ON" : "OFF",
         args.mlock ? "ON" : "OFF", args.no_mmap ? "ON" : "OFF",
         args.split_mode.empty() ? "default" : args.split_mode.c_str(),
@@ -9829,15 +9948,22 @@ int main(int argc, char ** argv) {
         bool ok; std::string load_err;
         {
             std::lock_guard<std::mutex> lk(ctx_ref.engine_mu);
-            ok = ctx_ref.engine.reload(target);
+            if (ctx_ref.swap_model) {
+                // re-resolves the new model's [MODEL_*] profile; sets model_id
+                ok = ctx_ref.swap_model(target, load_err);
+            } else {
+                ok = ctx_ref.engine.reload(target);
+                if (ok) {
+                    std::string p = ctx_ref.engine.model_path();
+                    auto slash = p.find_last_of("/\\"); if (slash != std::string::npos) p = p.substr(slash + 1);
+                    auto dot = p.find_last_of('.');     if (dot != std::string::npos) p = p.substr(0, dot);
+                    if (!p.empty()) ctx_ref.model_id = p;
+                } else load_err = ctx_ref.engine.last_error();
+            }
             if (ok) {
                 ctx_ref.load_error.clear();
                 ctx_ref.reset_engine_defaults();
-                std::string p = ctx_ref.engine.model_path();
-                auto slash = p.find_last_of("/\\"); if (slash != std::string::npos) p = p.substr(slash + 1);
-                auto dot = p.find_last_of('.');     if (dot != std::string::npos) p = p.substr(0, dot);
-                if (!p.empty()) ctx_ref.model_id = p;
-            } else load_err = ctx_ref.engine.last_error();
+            }
         }
         if (!ok) {
             res.status = 500;

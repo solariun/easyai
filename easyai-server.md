@@ -159,13 +159,13 @@ Model loading and inference tunables.
 | `flash_attn` | bool | `-fa`, `--flash-attn` | `off` | Free perf on every backend that supports it. |
 | `mlock` | bool | `--mlock` | `off` | Pin model weights in RAM. Needs `LimitMEMLOCK=infinity` on the unit. |
 | `no_mmap` | bool | `--no-mmap` | `off` | Required with `mlock` for portability. |
-| `memory_mode` | enum | `--memory-mode` | `auto` | Where the weights live. `gpu` = everything in GPU memory (the historical path; `mlock`/`no_mmap`/`ngl` honoured). `paged` = a MoE model's routed experts stay in the mmap'd GGUF and are read from disk on demand, everything else (attention, shared experts, embeddings, KV) on the GPU; a dense model splits whole layers GPU/disk. `auto` = `paged` only when the tensors exceed RAM − max(4 GiB, RAM/16) (iGPU / CPU-only) or VRAM − max(512 MiB, VRAM/32) (discrete GPU). See [Models larger than memory](#models-larger-than-memory-memory_mode). |
+| `memory_mode` | enum | `--memory-mode` | `auto` | Where the weights live. `gpu` = everything in GPU memory (the historical path; `mlock`/`no_mmap`/`ngl` honoured). `paged` = a MoE model's routed experts stay in the mmap'd GGUF and are read from disk on demand, everything else (attention, shared experts, embeddings, KV) on the GPU; a dense model splits whole layers GPU/disk. `auto` = `paged` only when the tensors exceed RAM − max(4 GiB, RAM/16) (iGPU / CPU-only; on an iGPU also capped by the GPU heap the driver reports — AMD's GTT — minus max(512 MiB, heap/32)) or VRAM − max(512 MiB, VRAM/32) (discrete GPU). See [Models larger than memory](#models-larger-than-memory-memory_mode). |
 | `expert_cache` | string | `--expert-cache` | `auto` | GPU hot-expert cache for a paged MoE model (llama.cpp's MoE cache): `auto` (discrete GPU: the VRAM left after the dense weights, KV and compute buffers; iGPU / unified memory: off — the CPU computes the experts from the page cache, measured faster), `off`, or a size in MiB. |
 | `no_expert_prefetch` | bool | `--no-expert-prefetch` | `off` | Paged mode: no read-ahead of routed experts (removes the per-layer routing hook). |
 | `no_kv_offload` | bool | `-nkvo`, `--no-kv-offload` | `off` | Keep KV cache on CPU even with GPU layers. |
 | `kv_unified` | bool | `--kv-unified` | `off` | Single unified KV buffer across sequences. |
 | `rope_scaling` | string | `--rope-scaling` | `yarn` | RoPE positional-encoding scaling for context extension beyond the model's training length. `none` (no scaling), `linear` (linear RoPE scaling), `yarn` (YaRN scaling). |
-| `rope_freq_scale` | float | `--rope-scale` | `2` | Scaling factor for RoPE frequencies. A value of 2 doubles the effective context window. |
+| `rope_freq_scale` | float | `--rope-scale` | `2` | Context-extension factor: 2 doubles the trained window, 4 quadruples it (128K → 512K). Same meaning as llama.cpp's `--rope-scale`; easyai hands llama.cpp `1/factor`. A value below 1 shrinks the window and logs a warning. |
 | `yarn_orig_ctx` | int | `--yarn-orig-ctx` | `131072` | The model's original training context length before YaRN extension. Needed when `rope_scaling=yarn` so the algorithm knows the boundary between trained and extended positions. |
 | `cache_type_k` | enum | `-ctk`, `--cache-type-k` | `f16` | `f32 / f16 / bf16 / q8_0 / q4_0 / q4_1 / q5_0 / q5_1 / iq4_nl`. |
 | `cache_type_v` | enum | `-ctv`, `--cache-type-v` | `f16` | Same options as K. Quantising V saves a lot of VRAM. |
@@ -992,7 +992,7 @@ requires the session cookie when `webui_password` is set):
 | GET | `/models/api/local` | List `.gguf` in `download_dir` (`name, size, mtime, is_current`). |
 | GET | `/models/api/local/detail?file=<name>` | GGUF params + fit + `[MODEL_*]` profile for one local model. |
 | POST | `/models/api/local/delete` | `{name}` → delete one (path-guarded; regular files only; not the running one). |
-| POST | `/models/api/run` | `{name, link?}` → hot-swap to that local model in-process; `link:true` also re-points the `ai.gguf` symlink. |
+| POST | `/models/api/run` | `{name, link?}` → hot-swap to that local model in-process, with that model's own `[MODEL_*]` profile applied exactly as on a restart (context, spec type, memory mode, sampling, alias); `link:true` also re-points the `ai.gguf` symlink. |
 | POST | `/models/api/symlink` | `{name}` → point the `--model` symlink at that local model (boot default; no reload). |
 | GET | `/models/api/hf/files?repo=<repo>` | List `.gguf` files in a HuggingFace repo (quant picker). |
 | POST | `/models/api/download` | `{repo, filename?}` → start a download (best quant if omitted; whole shard set for a sharded pick). |
@@ -1073,6 +1073,19 @@ drop-in's `LimitMEMLOCK=infinity` is what makes `mlock` actually work.
 Both apply to the `gpu` memory mode only: a paged load ignores them (it
 needs the mmap and must not pin it) and says so in its memory line.
 
+### Prompt cache
+
+The KV cache survives between requests: a new request reuses the prefix it
+shares with what is already cached (system prompt, tools, earlier turns)
+and reads only the rest, so a follow-up turn starts in seconds instead of
+re-reading the whole conversation. Hybrid / recurrent models (Qwen4,
+Qwen3.8, Qwen Next, Mamba) cannot roll their state back, so easyai keeps up
+to 3 checkpoints of the recurrent state (~110 MiB each on Qwen3.8), taken
+before the last token of each prompt. To keep the prompt identical between
+turns the system prompt states the date only; the exact time is a
+`[current time: …]` line at the end of the newest user message. The log
+line `prompt eval: N tok (M cached)` shows how much was reused.
+
 ### Models larger than memory (`memory_mode`)
 
 A GGUF bigger than RAM (or VRAM) loads when its routed MoE experts stay
@@ -1104,9 +1117,13 @@ changed.
 
 - `auto` (default) changes nothing for a model that fits: it pages only
   when the tensors exceed RAM − max(4 GiB, RAM/16) on an iGPU or
-  CPU-only box, VRAM − max(512 MiB, VRAM/32) on a discrete card. If the
-  weights fit but the full-GPU load still fails (a long context's KV
-  cache), it retries once as `paged`.
+  CPU-only box, VRAM − max(512 MiB, VRAM/32) on a discrete card. On an
+  iGPU the budget is also capped by the GPU heap the driver reports (on
+  AMD the GTT, `ttm.pages_limit`) minus max(512 MiB, heap/32): a 35.9 GiB
+  model on a 91 GiB box with a 29 GiB GTT loads `paged`, and the load
+  line says "exceed … of the iGPU heap (GTT)". If the weights fit but the
+  full-GPU load still fails (a long context's KV cache), it retries once
+  as `paged`.
 - `paged` with a MoE: experts in the mmap'd file (zero copy, never
   pinned), everything else and the KV cache on the GPU (`ngl = 99`),
   CPU repacking off, prompt ubatch raised to 2048. With a dense model:

@@ -65,6 +65,13 @@ bool is_expert_tensor(const std::string & tensor_name);
 // "blk.12.ffn_up_exps.weight" → 12; -1 when the name has no block index.
 int layer_of_tensor(const std::string & tensor_name);
 
+// The weight a ggml scheduler copy stands for: the last '#'-separated
+// segment that looks like a tensor name (contains '.'). Handles both
+// "Vulkan0#blk.0.ffn_up_exps.weight#0" (llama.cpp before 2026-12-19) and
+// "s21#Vulkan0#blk.0.ffn_up_exps.weight" (pin 6e57182). Empty when the
+// name is not a copy.
+std::string copy_source_name(const std::string & copy_name);
+
 // "ffn_moe_topk-12" with prefix "ffn_moe_topk" → 12; -1 otherwise.
 // Matches the names llama.cpp's graph callback gives MoE nodes ("%s-%d").
 int layer_of_node(const char * node_name, const char * prefix);

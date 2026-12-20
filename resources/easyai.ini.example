@@ -306,7 +306,8 @@
 ;split_mode       = layer
 
 ; Context extension. rope_scaling = none | linear | yarn;
-; rope_freq_scale = RoPE frequency scale; yarn_orig_ctx = the model's
+; rope_freq_scale = context-extension factor (4 = 128K -> 512K, like
+; llama.cpp's --rope-scale; values below 1 shrink it); yarn_orig_ctx = the model's
 ; original training context (0 = from the GGUF). Also --rope-scaling,
 ; --rope-scale, --yarn-orig-ctx.
 ;rope_scaling     = yarn
@@ -413,6 +414,84 @@
 ; value. Below is a full reference covering EVERY key the engine
 ; accepts — copy, rename `TEMPLATE`, uncomment what you want.
 ;
+; Shipped profile for the Qwen4 family (same block the installer writes).
+# Qwen4 family (qwen4exp: hybrid recurrent/attention MoE, MTP head,
+# native 1M context) — added 2026-12-19, spec.md "Qwen4 model profile".
+#   * rope_scaling = none: Qwen4 is trained for 1,048,576 tokens, so the
+#     [ENGINE] YaRN stretch must not apply (none also forces the RoPE
+#     frequency scale to 1).
+#   * spec_type = draft-mtp: the GGUF's own multi-token-prediction head
+#     drafts 2 tokens per step (≈1.2-1.45x decode, measured on CPU).
+#   * reasoning_effort = high: the template knows xhigh | high | low | off;
+#     high is its default, xhigh thinks much longer.
+#   * sampling = the GGUF's general.sampling defaults (temp 1.0, top_p 0.95,
+#     top_k 20) + presence_penalty 1.5 as the anti-loop net.
+[MODEL_Qwen4]
+alias            = Qwen4+
+flash_attn       = on
+cache_type_k     = q8_0
+cache_type_v     = q8_0
+mlock            = on
+no_mmap          = on
+split_mode       = none
+context          = 524288
+rope_scaling     = none
+rope_freq_scale  = 1.0
+spec_type        = draft-mtp
+spec_draft_n_max = 2
+reasoning_effort = high
+temperature      = 1.0
+top_p            = 0.95
+top_k            = 20
+min_p            = 0.0
+repeat_penalty   = 1.0
+presence_penalty = 1.5
+frequency_penalty = 0.05
+max_tokens       = 32768
+
+# Qwen3.8 Flash Next (qwen4exp preview: MoE with 512 experts, 10 active,
+# no MTP head, native 256K context) — added 2026-12-19, spec.md
+# "Qwen3.8 model profile".
+#   * memory_mode = auto: the IQ4_XS quant is ~87 GiB, more than an 85 GiB
+#     GTT, so auto pages the routed experts from the mmap'd GGUF (attention,
+#     shared experts and KV stay on the GPU); where it fits it loads on the
+#     GPU. mlock / no_mmap = off: paging needs the mmap, and pinning 87 GiB
+#     would starve the page cache that holds the hot experts.
+#   * expert_cache = auto: off on an iGPU (the CPU computes experts from
+#     the page cache, measured faster), the spare VRAM on a discrete GPU.
+#     Expert prefetch (MADV_WILLNEED of the routed experts) stays on.
+#   * rope_scaling = none, context = 262144: the native window.
+#   * spec_type = none: the GGUF has no MTP head and there is no draft model.
+#   * reasoning_effort = medium: the template knows xhigh (its default;
+#     high maps to it) | medium | low; at paged decode speed xhigh thinks
+#     for minutes.
+#   * sampling = the GGUF's general.sampling defaults (temp 1.0, top_p 0.95,
+#     top_k 20) + presence_penalty 1.5 as the anti-loop net.
+[MODEL_Qwen3.8]
+alias            = Qwen3.8+
+flash_attn       = on
+cache_type_k     = q8_0
+cache_type_v     = q8_0
+memory_mode      = auto
+expert_cache     = auto
+no_expert_prefetch = off
+mlock            = off
+no_mmap          = off
+split_mode       = none
+context          = 262144
+rope_scaling     = none
+rope_freq_scale  = 1.0
+spec_type        = none
+reasoning_effort = medium
+temperature      = 1.0
+top_p            = 0.95
+top_k            = 20
+min_p            = 0.0
+repeat_penalty   = 1.0
+presence_penalty = 1.5
+frequency_penalty = 0.05
+max_tokens       = 32768
+
 ;[MODEL_TEMPLATE]
 ;; Public model-id this profile advertises once matched, overriding
 ;; the [SERVER] alias. Single name; NOT a match key (matching is by
