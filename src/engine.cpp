@@ -19,9 +19,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -863,6 +865,21 @@ static bool is_effort_rejection(const std::string & what) {
 // to the nearest level the template accepts when it throws an
 // effort-related exception. Unrelated exceptions propagate untouched.
 // Declared in engine.hpp so the ladder can be exercised without a model.
+// The chat template names special tokens its parser has to SEE in the text
+// (Qwen4 marks "</think>" and its tool-call markers as control tokens).
+// Every name that is exactly one token is kept when tokens are turned into
+// text; all other special tokens stay hidden, as before.
+std::set<int32_t> tokens_kept_in_text(
+        const std::vector<std::string> & preserved,
+        const std::function<std::vector<int32_t>(const std::string &)> & tokenize) {
+    std::set<int32_t> keep;
+    for (const auto & name : preserved) {
+        const std::vector<int32_t> ids = tokenize(name);
+        if (ids.size() == 1) keep.insert(ids[0]);
+    }
+    return keep;
+}
+
 common_chat_params apply_reasoning_effort(const common_chat_templates * templates,
                                           common_chat_templates_inputs & in,
                                           const std::string & requested,
@@ -981,6 +998,22 @@ struct Engine::Impl {
     // template embedded in the GGUF. Resolved (read into a string) by
     // load() and passed as the override to common_chat_templates_init.
     std::string  chat_template_file;
+    // Special tokens of the current chat template that must reach the text
+    // (see tokens_kept_in_text). Refreshed from every rendered prompt.
+    std::set<llama_token> kept_tokens;
+    void keep_template_tokens(const common_chat_params & p) {
+        const llama_vocab * vocab = llama_model_get_vocab(model());
+        kept_tokens = tokens_kept_in_text(p.preserved_tokens,
+            [vocab](const std::string & name) {
+                return common_tokenize(vocab, name, /*add_special=*/false,
+                                       /*parse_special=*/true);
+            });
+    }
+    // Text of one generated token: special tokens are hidden unless the
+    // template asked to keep them.
+    std::string piece_of(llama_token id) {
+        return common_token_to_piece(ctx(), id, /*special=*/kept_tokens.count(id) > 0);
+    }
     // Reasoning extraction format for render(). Default AUTO (≡ DEEPSEEK
     // for templates that support it). Overridden by Engine::reasoning_format.
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_AUTO;
@@ -1221,7 +1254,7 @@ struct Engine::Impl {
             // Emit `last_id` to the caller. We do this BEFORE adding it
             // to the next batch so streaming sees tokens as they're
             // accepted, not buffered.
-            std::string piece = common_token_to_piece(ctx(), last_id, /*special=*/false);
+            std::string piece = piece_of(last_id);
             raw += piece;
             if (on_token) on_token(piece);
             ++generated;
@@ -1357,7 +1390,7 @@ struct Engine::Impl {
                     // EOG mid-draft → emit nothing past it and stop.
                     return raw;
                 }
-                std::string p = common_token_to_piece(ctx(), id, /*special=*/false);
+                std::string p = piece_of(id);
                 raw += p;
                 if (on_token) on_token(p);
                 ++generated;
@@ -1405,7 +1438,7 @@ struct Engine::Impl {
 
             if (llama_vocab_is_eog(vocab, id)) break;
 
-            std::string piece = common_token_to_piece(ctx(), id, /*special=*/false);
+            std::string piece = piece_of(id);
             raw += piece;
             if (on_token) on_token(piece);
 
@@ -2439,6 +2472,7 @@ std::string Engine::generate() {
     p_->last_error.clear();
 
     auto chat_p = p_->render(/*add_generation_prompt=*/true);
+    p_->keep_template_tokens(chat_p);
 
     // Compute how many KV tokens are already cached so we only feed the new
     // tail. Sequence 0 is what we use; pos_max+1 is the next empty position.
@@ -2600,6 +2634,7 @@ std::string Engine::chat_continue() {
             break;
         }
         auto chat_p = p_->render(/*add_generation_prompt=*/true);
+        p_->keep_template_tokens(chat_p);
         std::string raw = generate();
         if (!p_->last_error.empty() && raw.empty()) return {};
 
@@ -3122,6 +3157,7 @@ Engine::GeneratedTurn Engine::generate_one() {
     p_->last_error.clear();
 
     auto chat_p = p_->render(/*add_generation_prompt=*/true);
+    p_->keep_template_tokens(chat_p);
     std::string raw = generate();
 
     // Zero-work retry loop. The model emitted EOG on the first sample
@@ -3168,6 +3204,7 @@ Engine::GeneratedTurn Engine::generate_one() {
             "[easyai] generate_one zero-work retry %d/%d\n",
             zero_work_retries, kMaxZeroWorkRetries);
         chat_p = p_->render(/*add_generation_prompt=*/true);
+        p_->keep_template_tokens(chat_p);
         raw = generate();
     }
 

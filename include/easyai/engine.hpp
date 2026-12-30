@@ -26,6 +26,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -547,5 +548,14 @@ class Engine {
                                             ::common_chat_templates_inputs & in,
                                             const std::string & requested,
                                             std::map<std::string, std::string> & effort_remap);
+
+// Which special tokens stay visible when generated tokens are turned into
+// text: the ones the chat template lists as `preserved_tokens` and that are
+// exactly one token ("</think>", tool-call markers). `tokenize` maps a name
+// to token ids with special tokens parsed. Internal to the Engine — exposed
+// only so it is testable without loading a model.
+std::set<int32_t> tokens_kept_in_text(
+        const std::vector<std::string> & preserved,
+        const std::function<std::vector<int32_t>(const std::string &)> & tokenize);
 
 }  // namespace easyai

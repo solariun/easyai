@@ -309,6 +309,31 @@ self-gate on their flags:
   Note: against an easyai-server this double-injects the date/time block
   (cli + server); both read their own wall clock.
 
+## Special tokens kept in the generated text (AUTHORITATIVE — 2026-12-30)
+
+- Generated tokens are turned into text with special (control) tokens
+  hidden, **except** the ones the chat template lists in
+  `common_chat_params::preserved_tokens` and that are exactly one token.
+  Those are kept. This is the rule `llama-server` applies.
+- Why: the template's parser finds the end of the thinking and the tool
+  calls by these markers. Qwen4 (`tokenizer.ggml.pre = qwen4`) marks
+  `<think>`, `</think>`, `<tool_call>` and `</tool_call>` as control tokens;
+  hidden, the whole reply parses as thinking with empty content, which the
+  server reports as "incomplete response".
+- Where: `Engine::Impl::keep_template_tokens()` refreshes the set after
+  every render that precedes a generation; `piece_of()` is the only place
+  that turns a generated token into text (plain and speculative paths).
+- The set is rebuilt from each rendered prompt, so a model swap or a
+  different tool set never leaves stale ids behind.
+- Proven: unit test on the real Qwen4 template (the set contains
+  `</think>`; with the marker the parser splits thinking and answer, without
+  it the answer is empty). Checked on the installed server with Qwen4 35B
+  and its Coder build, streamed: thinking in `reasoning_content`, clean
+  `content`, `incomplete: false`.
+- Open: non-streamed replies keep the thinking inline in `content`
+  (`<think>…</think>`), as they did before for models whose markers are
+  ordinary tokens.
+
 ## Reasoning-effort fallback ladder (AUTHORITATIVE — 2026-10-04)
 
 **Plain words.** The operator or the client asks for a thinking depth

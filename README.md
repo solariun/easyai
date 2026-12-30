@@ -217,6 +217,30 @@ A running log of user-facing changes. Latest first — keep this list
 current as features land so anyone returning to the repo (or
 landing on it for the first time) sees what shipped recently.
 
+### 2026-12-30 — Qwen4: thinking no longer shows up as the answer
+
+With Qwen4 models every reply came out as one block starting with `<think>`,
+the Reasoning box stayed empty, and short replies ended with the
+"(incomplete response …)" banner. Cause: Qwen4 marks `</think>` (and its
+tool-call markers) as **control tokens**, and the engine dropped every
+control token when it turned the model's output into text. Without the
+closing marker the parser counted the whole reply as thinking and the answer
+as empty.
+
+The engine now keeps the special tokens the chat template asks for
+(llama.cpp's `preserved_tokens`, the same rule `llama-server` uses) and
+still hides all the others. Older models, whose markers are ordinary tokens,
+behave as before. Test: `tests/test_reasoning_effort.cpp` renders the real
+Qwen4 template (`tests/fixtures/qwen4_chat_template.jinja`) and checks the
+split. Decision and details: [`spec.md`](spec.md), "Special tokens kept in
+the generated text".
+
+Proven on the installed server with Qwen4 35B and the Qwen4 35B Coder build:
+a streamed "hello there" now delivers the thinking as `reasoning_content`,
+the answer as `content` with no tag in it, and `incomplete: false`. Open: a
+non-streamed reply (`"stream": false`) still carries the thinking inline as
+`<think>…</think>` at the start of `content`, for every model.
+
 ### 2026-12-30 — installer: `--uninstall`, `--uninstall-all`, GPU memory 27 GiB in all
 
 `install_easyai_server.sh --uninstall` takes easyai out of the system —
