@@ -217,6 +217,48 @@ A running log of user-facing changes. Latest first — keep this list
 current as features land so anyone returning to the repo (or
 landing on it for the first time) sees what shipped recently.
 
+### 2026-12-30 — installer: `--uninstall`, `--uninstall-all`, GPU memory 27 GiB in all
+
+`install_easyai_server.sh --uninstall` takes easyai out of the system —
+service, programs, libraries, the mDNS / limits / polkit files, the power
+timer, the GPU memory limit in GRUB — and **keeps** the models, the settings
+(`/etc/easyai`) and the data (`/var/lib/easyai`: RAG notes, workspace), so
+the next install finds them. `--uninstall-all` deletes those too, with the
+service user. Both show what goes and what stays and ask first (`--yes`
+skips that); running one twice is no error. System packages, ROCm, the
+hostname and `llama-*` binaries of a distribution package are never
+touched. Table: [`LINUX_SERVER.md`](LINUX_SERVER.md) §13.
+
+`--gtt` now means the memory an AMD built-in chip may use **in all**
+(BIOS share + GTT), default **27 GiB** (was 29 GiB of GTT). On a box whose
+BIOS already gives the chip 16 GiB, the old way of counting let it borrow
+more than Linux has.
+
+**Fix: the service refused to start after the 2026-12-19 pin.** The unit's
+start check looked for `libllama-common.so.0`, but that llama.cpp builds
+`libllama-common.so.1`, so every fresh install or upgrade ended with
+`missing /usr/lib/easyai/libllama-common.so.0`. The unit now takes the name
+from the installed library. Run the installer once more to rewrite the unit.
+
+Proven on a Ryzen 9 6900HX box (16 GiB BIOS share, 15.5 GB for Linux):
+real install, real `--uninstall` and reinstall, Qwen4 35B Q4_K_M answering at
+7.8 tok/s in `paged` memory mode. `--uninstall-all` ran only against a
+stand-in system. On the same box Qwen 3.8 Flash 177B Q4_K_M (119 GB, 75 GiB
+of experts left on the SSD) loads in 7 s in `paged` mode and answers at
+1.0–1.45 tok/s, reading the prompt at 19 tok/s; the disk is the limit
+(about 900 MB/s read, processor mostly idle).
+
+Open:
+- A GGUF with a tensor type llama.cpp does not know (seen: type 65 in an
+  IQ1_M of Qwen 3.8 Flash 177B) fails to load, and the memory line wrongly
+  blames it on "did not fit".
+- The `/models` downloader does not resume: on 100 GB files a dropped
+  connection ends the download and the partial file is deleted (seen twice).
+  It also refuses files in a sub-folder of a repo and `.partNofM` pieces.
+- With `qwen4exp` models the expert pager reports "0 MoE layers … read-ahead
+  idle", so its read-ahead and counters do nothing there; the experts are
+  paged by the plain mmap.
+
 ### 2026-12-19 — llama.cpp pin moved: Qwen4 loads
 
 Qwen4 GGUFs (architecture `qwen4exp`) stopped at `unknown pre-tokenizer type:

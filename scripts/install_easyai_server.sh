@@ -49,6 +49,8 @@
 #                                                    # — e.g. ai-pro → ai-pro.local)
 #                                                    # ignored under --no-avahi
 #   ./install_easyai_server.sh --ctx-size 32768   # default 524288 (512 K)
+#   ./install_easyai_server.sh --gtt 27            # GiB an AMD built-in chip may use IN ALL
+#                                                    # (BIOS share + GTT; default 27, reboot to apply)
 #   ./install_easyai_server.sh --ngl 99            # GPU layers (-1=auto, 0=CPU)
 #   ./install_easyai_server.sh --no-mlock --use-mmap
 #   ./install_easyai_server.sh --temperature 0.2 --top-k 50 --min-p 0.03
@@ -197,6 +199,15 @@
 #                                                    # ~/opt/vulkan-sdk).
 #   ./install_easyai_server.sh --vulkan-sdk 1.4.363.1 # pick the SDK version.
 #   ./install_easyai_server.sh --no-service          # build/install only
+#   ./install_easyai_server.sh --uninstall           # take easyai out of the system: service,
+#                                                    #   programs, libraries, system hooks, the
+#                                                    #   GPU memory limit. KEEPS the models, the
+#                                                    #   settings (/etc/easyai) and the data
+#                                                    #   (/var/lib/easyai: RAG notes, workspace).
+#                                                    #   Shows what goes and what stays, then asks.
+#   ./install_easyai_server.sh --uninstall-all       # the same, and DELETES the models, settings
+#                                                    #   and data too, with the service user
+#   ./install_easyai_server.sh --uninstall -y        # -y / --yes: do not ask (uninstall only)
 #   ./install_easyai_server.sh -h                    # show this help
 # ============================================================================
 
@@ -243,7 +254,8 @@ whisper_ref="0c7be696371069e0baa2515ed7aa08d5a5473aa6"    # 2026-10-12; --whispe
 
 install_prefix="/usr"
 backend="auto"                                # auto|vulkan|cuda|hip|cpu
-gtt_gb=29                                     # AMD iGPU GTT (only used by RDNA2/iGPU)
+gtt_gb=27                                     # --gtt: GiB an AMD iGPU may use IN ALL = the share the BIOS
+                                              # set aside + what it borrows from Linux (GTT, ttm.pages_limit)
 jobs="$(nproc 2>/dev/null || echo 4)"
 
 do_install=1                                  # apt-get install deps
@@ -269,6 +281,8 @@ do_avahi=1
 do_presets=1                                  # symlink easy-code → /usr/bin/ai
 do_model=1
 do_upgrade=0
+do_uninstall=0                                # --uninstall (1) keeps models/settings/data; --uninstall-all (2) deletes them
+assume_yes=0                                  # -y / --yes: uninstall without asking
 do_latest=0                                   # --latest: newest llama.cpp, whisper.cpp, submodules
 copy_model=0
 do_rocm_install=1                             # auto-install minimal ROCm SDK
@@ -590,6 +604,9 @@ while [[ $# -gt 0 ]]; do
         --swap-tune)        do_swap="tune"; shift ;;
         --keep-swap)        do_swap=""; shift ;;
         --upgrade)          do_upgrade=1; shift ;;
+        --uninstall)        [[ $do_uninstall -eq 2 ]] || do_uninstall=1; shift ;;
+        --uninstall-all)    do_uninstall=2; shift ;;
+        -y|--yes)           assume_yes=1; shift ;;
         --latest)           do_latest=1; do_upgrade=1; shift ;;
         --enable-now)       do_enable_now=1; shift ;;
         --no-enable)        do_enable_now=0; shift ;;
@@ -974,8 +991,147 @@ case "$backend_resolved" in
     *) die "unknown backend: $backend_resolved" ;;
 esac
 
+# ---------- uninstall --------------------------------------------------------
+# --uninstall      takes easyai out of the system and keeps what cannot be
+#                  downloaded again or was set by hand: the models, the
+#                  settings (/etc/easyai), the data (/var/lib/easyai) and
+#                  the service user that owns them. Installing again finds
+#                  all of it.
+# --uninstall-all  the same, and deletes those too.
+# Both say what goes and what stays and ask first (-y / --yes skips the
+# question); both can be run again: what is gone already is skipped.
+# Left alone on purpose, because other programs use them: system packages,
+# the ROCm SDK, the hostname, the swap setting, /usr/local/bin/ryzenadj and
+# the source folders ($src_root).
+# EASYAI_ROOT is for tests/test_installer.sh: every path is taken under it.
+if [[ $do_uninstall -ne 0 ]]; then
+    un_root="${EASYAI_ROOT:-}"
+    un_units_dir="$un_root/etc/systemd/system"
+    un_bin="$un_root$install_prefix/bin"
+    un_units=("$service_name" easyai-assistant.service easyai-tts-kokoro.service easyai-tdp.timer easyai-tdp.service)
+    un_progs=(easyai-server easy-code easyai-local easyai-agent easyai-chat easyai-recipes easyai-mcp-server easyai-cli easyai-assistant)
+    un_files=("$un_root/etc/ld.so.conf.d/easyai.conf" "$un_root/etc/security/limits.d/easyai.conf"
+              "$un_root/etc/polkit-1/rules.d/50-easyai-services.rules" "$un_root/etc/sysctl.d/60-easyai-swap.conf"
+              "$un_root/etc/avahi/services/easyai.service")
+    un_dirs=("$un_root$install_prefix/lib/easyai" "$un_root/opt/easyai")
+    un_keep=("$un_root$config_dir" "$un_root$service_home")
+    un_grub="$un_root/etc/default/grub"
+    un_found=0
+    # Only a folder of ours, never a short or foreign path: these run as root.
+    un_rmdir() {
+        case "$1" in *easyai*) ;; *) die "refusing to delete $1 (not an easyai folder)" ;; esac
+        [[ -e "$1" ]] || return 0
+        un_found=1; log "removing $1"; sudo rm -rf -- "$1"
+    }
+
+    un_running=""
+    systemctl is-active --quiet "$service_name" 2>/dev/null && un_running=" — it RUNS NOW and will be stopped, with whatever it is answering"
+    un_models="$(sudo du -sh "$un_root$service_model_dir" 2>/dev/null | cut -f1 || true)"
+    echo
+    echo "easyai uninstall$([[ $do_uninstall -eq 2 ]] && echo ', models and settings included (--uninstall-all)')"
+    echo "    removed  the service $service_name$un_running"
+    echo "             the programs in $install_prefix/bin, $install_prefix/lib/easyai, /opt/easyai (voices' programs)"
+    echo "             the power timer, the mDNS, limits and polkit files, the GPU memory limit in GRUB"
+    if [[ $do_uninstall -eq 2 ]]; then
+        echo "    DELETED  $service_home: the models${un_models:+ ($un_models)}, RAG notes, workspace, voices"
+        echo "             $config_dir: easyai.ini, the API key, system.txt"
+        echo "             the user and group $service_user"
+    else
+        echo "    kept     $service_home: the models${un_models:+ ($un_models)}, RAG notes, workspace, voices"
+        echo "             $config_dir: easyai.ini, the API key, system.txt; and the user $service_user"
+    fi
+    echo "    left     system packages, the ROCm SDK, the hostname, swap, ryzenadj, the sources in $src_root"
+    if [[ $assume_yes -ne 1 ]]; then
+        [[ -t 0 ]] || die "nobody is here to answer; add --yes"
+        ask "Go ahead?" || { echo "Nothing was changed."; exit 0; }
+    fi
+
+    # Timers and services: stopped, disabled, and every trace of the unit gone.
+    for unit in "${un_units[@]}"; do
+        [[ -e "$un_units_dir/$unit" || -d "$un_units_dir/$unit.d" ]] || continue
+        un_found=1; log "stopping and removing $unit"
+        sudo systemctl disable --now "$unit" 2>/dev/null || true
+        sudo systemctl stop "$unit" 2>/dev/null || true
+        sudo systemctl reset-failed "$unit" 2>/dev/null || true
+        sudo rm -f  "$un_units_dir/$unit" "$un_units_dir"/*.wants/"$unit"
+        sudo rm -rf "$un_units_dir/$unit.d"
+    done
+    [[ $un_found -eq 0 ]] || sudo systemctl daemon-reload
+
+    for prog in "${un_progs[@]}"; do
+        [[ -e "$un_bin/$prog" || -L "$un_bin/$prog" ]] || continue
+        un_found=1; log "removing $un_bin/$prog"; sudo rm -f "$un_bin/$prog"
+    done
+    # `ai` is ours only while it points at easy-code.
+    if [[ -L "$un_bin/ai" && "$(readlink "$un_bin/ai")" == *easy-code ]]; then
+        un_found=1; log "removing $un_bin/ai"; sudo rm -f "$un_bin/ai"
+    fi
+    # The llama.cpp tools: only those this installer put there, which carry
+    # its library path. A llama-* from a distribution package stays.
+    un_tools=0
+    for tool in "$un_bin"/llama-*; do
+        [[ -f "$tool" ]] || continue
+        LC_ALL=C grep -aqF 'ORIGIN/../lib/easyai' "$tool" 2>/dev/null || continue
+        sudo rm -f "$tool"; un_tools=$((un_tools + 1))
+    done
+    [[ $un_tools -eq 0 ]] || { un_found=1; log "removed $un_tools llama.cpp tools from $un_bin"; }
+
+    for d in "${un_dirs[@]}"; do un_rmdir "$d"; done
+    un_avahi=0
+    for f in "${un_files[@]}"; do
+        [[ -e "$f" ]] || continue
+        un_found=1; log "removing $f"; sudo rm -f "$f"
+        [[ "$f" == */avahi/* ]] && un_avahi=1
+    done
+    sudo ldconfig 2>/dev/null || true
+    if [[ $un_avahi -eq 1 ]] && systemctl is-active --quiet avahi-daemon 2>/dev/null; then
+        sudo systemctl reload-or-restart avahi-daemon || true
+    fi
+
+    # The GPU memory limit this installer wrote into GRUB.
+    if [[ -f "$un_grub" ]] && grep -qE 'ttm\.pages_limit=[0-9]+' "$un_grub"; then
+        un_found=1; log "removing ttm.pages_limit from $un_grub (the GPU memory limit goes back at the next restart)"
+        sudo sed -ri 's/ ?ttm\.pages_limit=[0-9]+//g' "$un_grub"
+        sudo update-grub || sudo grub-mkconfig -o /boot/grub/grub.cfg || warn "GRUB's menu could not be renewed; the old limit may stay"
+    fi
+
+    if [[ $do_uninstall -eq 2 ]]; then
+        for d in "${un_keep[@]}"; do un_rmdir "$d"; done
+        if id "$service_user" >/dev/null 2>&1; then
+            un_found=1; log "removing the user $service_user"
+            sudo userdel "$service_user" || warn "the user $service_user could not be removed"
+        fi
+        if getent group "$service_group" >/dev/null 2>&1; then
+            sudo groupdel "$service_group" || true
+        fi
+    fi
+
+    echo
+    if [[ $un_found -eq 0 ]]; then
+        echo "easyai is not installed here; nothing was changed."
+    elif [[ $do_uninstall -eq 2 ]]; then
+        echo "easyai is gone, with its models, settings and data."
+    else
+        echo "easyai is gone. Kept for the next install: $service_home (models, notes, workspace) and $config_dir (settings, API key)."
+        echo "To delete those too: scripts/install_easyai_server.sh --uninstall-all"
+    fi
+    exit 0
+fi
+
 # ---------- print effective config -----------------------------------------
-gtt_pages=$(( gtt_gb * 262144 ))     # GTT page count, 4 KiB per page
+# --gtt counts the graphics chip's memory in all, which is what a model sees.
+# A BIOS that already sets a large share aside leaves that much less to
+# borrow from Linux: on the 6900HX box "ai" the BIOS gives the chip 16 GiB
+# and Linux keeps 15.5, so 27 GiB in all is a GTT of 11 — a GTT of 27 there
+# would let the chip take every page Linux has. The usual 0.5 GiB share
+# rounds to 0 and changes nothing.
+gtt_bios_gb=0
+for gtt_f in /sys/class/drm/card[0-9]*/device/mem_info_vram_total; do
+    [[ -r "$gtt_f" && "$(cat "${gtt_f%/*}/vendor" 2>/dev/null)" == "0x1002" ]] || continue
+    gtt_bios_gb=$(( $(cat "$gtt_f") / 1073741824 )); break
+done
+gtt_borrow_gb=$(( gtt_gb > gtt_bios_gb ? gtt_gb - gtt_bios_gb : 0 ))
+gtt_pages=$(( gtt_borrow_gb * 262144 ))     # GTT page count, 4 KiB per page
 
 log "effective config:"
 printf '    src_root         = %s\n' "$src_root"
@@ -2822,15 +2978,17 @@ esac
 # ---------- AMD iGPU GTT kernel cmdline ------------------------------------
 # Only meaningful for RDNA2 iGPUs that need a large GTT to fit a model.
 if [[ $do_kernel -eq 1 && "$backend_resolved" == "vulkan" ]]; then
-    if grep -qiE 'amd|radeon' <(lspci 2>/dev/null) \
+    if [[ $gtt_borrow_gb -le 0 ]]; then
+        log "GPU memory: the BIOS already sets $gtt_bios_gb GiB aside, --gtt $gtt_gb asks for no more — kernel cmdline untouched"
+    elif grep -qiE 'amd|radeon' <(lspci 2>/dev/null) \
             && [[ -f /etc/default/grub ]]; then
-        log "patching /etc/default/grub for ttm.pages_limit=$gtt_pages (GTT $gtt_gb GiB)"
+        log "patching /etc/default/grub for ttm.pages_limit=$gtt_pages (GPU memory $gtt_gb GiB in all = $gtt_bios_gb from the BIOS + $gtt_borrow_gb GTT)"
         if grep -qE 'ttm\.pages_limit=' /etc/default/grub; then
             current=$(grep -oE 'ttm\.pages_limit=[0-9]+' /etc/default/grub | head -n1 | cut -d= -f2)
             if [[ "$current" == "$gtt_pages" ]]; then
                 log "ttm.pages_limit=$gtt_pages already set in /etc/default/grub; nothing to do"
             else
-                log "updating ttm.pages_limit: $current → $gtt_pages (GTT $(( current / 262144 )) → $gtt_gb GiB)"
+                log "updating ttm.pages_limit: $current → $gtt_pages (GTT $(( current / 262144 )) → $gtt_borrow_gb GiB)"
                 sudo sed -ri "s|ttm\.pages_limit=[0-9]+|ttm.pages_limit=$gtt_pages|g" /etc/default/grub
                 sudo update-grub || sudo grub-mkconfig -o /boot/grub/grub.cfg || true
                 warn "kernel cmdline updated — REBOOT required; verify with: cat /proc/cmdline"
@@ -3163,6 +3321,14 @@ if [[ $do_service -eq 1 ]]; then
     done
 
     log "writing /etc/systemd/system/$service_name"
+    # The unit checks that the llama.cpp library the server asks for is there.
+    # Its name carries llama.cpp's ABI number, which moves with the pin:
+    # libllama-common.so.0 until the 2026-12-19 pin, .so.1 since. A fixed
+    # ".so.0" here kept the service from ever starting on 2026-12-30 (ai):
+    # "missing /usr/lib/easyai/libllama-common.so.0". Take the name the
+    # installed chain itself gives (libllama-common.so → libllama-common.so.N).
+    common_lib="$(readlink "$install_prefix/lib/easyai/libllama-common.so" 2>/dev/null || true)"
+    [[ "$common_lib" == libllama-common.so.* ]] || common_lib="libllama-common.so"
     sudo tee "/etc/systemd/system/$service_name" >/dev/null <<UNIT
 [Unit]
 Description=easyai OpenAI-compatible LLM server
@@ -3214,7 +3380,7 @@ Environment=XDG_CACHE_HOME=$service_home/cache
 # Where libllama / libggml / libeasyai live — kept out of /usr/lib so we
 # never collide with another package's install.
 Environment=LD_LIBRARY_PATH=$install_prefix/lib/easyai
-ExecStartPre=/bin/sh -c 'test -f $install_prefix/lib/easyai/libllama-common.so.0 || (echo "missing $install_prefix/lib/easyai/libllama-common.so.0 — re-run install_easyai_server.sh --upgrade" >&2; exit 1)'
+ExecStartPre=/bin/sh -c 'test -f $install_prefix/lib/easyai/$common_lib || (echo "missing $install_prefix/lib/easyai/$common_lib — re-run install_easyai_server.sh --upgrade" >&2; exit 1)'
 $( [[ -f "$api_key_file" ]] && echo "Environment=\"EASYAI_API_KEY_FILE=$api_key_file\"" )
 $( [[ -f "$api_key_file" ]] && echo "ExecStartPre=/bin/sh -c 'test -r \"$api_key_file\"'" )
 ExecStart=/bin/sh -c '$( [[ -f "$api_key_file" ]] && echo "EASYAI_API_KEY=\$(cat $api_key_file) " )exec $install_prefix/bin/easyai-server$arg_string'

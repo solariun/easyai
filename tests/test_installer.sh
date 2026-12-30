@@ -180,4 +180,74 @@ lt="$tmpd/latest"; mkdir -p "$lt"
 for c in pinned-\>latest latest-\>pin sub-\>remote sub-\>recorded clone+latest; do
     name="fetch_repo $c"; check grep -q "^$c 1$" "$lt/out"
 done
+
+# ---- the unit's library check follows llama.cpp's ABI number ----------------
+name="unit guard: no fixed .so.0";   check test "$(server_unit | grep -c 'libllama-common\.so\.0')" = 0
+name="unit guard: name from the chain"; check grep -q 'common_lib="\$(readlink "\$install_prefix/lib/easyai/libllama-common.so"' "$script"
+name="unit guard uses it";           check test "$(server_unit | grep -c 'test -f \$install_prefix/lib/easyai/\$common_lib ')" = 1
+
+# ---- --uninstall / --uninstall-all, run against a stand-in system -----------
+# EASYAI_ROOT puts every path under a temporary folder; sudo, systemctl and
+# the tools that change the system are stand-ins that write what they were
+# asked into $ut/calls.
+ut="$(mktemp -d)"; trap 'rm -rf "$tmpd" "$ut"' EXIT
+mkdir -p "$ut/s"
+ustub() { printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n%s\n' "$1" "$ut" "$2" > "$ut/s/$1"; chmod +x "$ut/s/$1"; }
+ustub sudo 'exec "$@"'
+ustub systemctl 'case "$1" in is-active) exit 1 ;; esac'
+ustub update-grub ''; ustub ldconfig ''; ustub userdel ''; ustub groupdel ''
+ustub id 'exit 0'; ustub getent 'exit 0'
+utree() {   # an installed easyai, with a model, settings and notes
+    rm -rf "$ut/r" "$ut/calls"; : > "$ut/calls"
+    mkdir -p "$ut/r/etc/systemd/system/multi-user.target.wants" "$ut/r/etc/systemd/system/easyai-server.service.d" \
+             "$ut/r/usr/bin" "$ut/r/usr/lib/easyai" "$ut/r/opt/easyai/piper" "$ut/r/etc/ld.so.conf.d" "$ut/r/etc/security/limits.d" \
+             "$ut/r/etc/polkit-1/rules.d" "$ut/r/etc/avahi/services" "$ut/r/etc/default" "$ut/r/etc/easyai" \
+             "$ut/r/var/lib/easyai/models" "$ut/r/var/lib/easyai/rag"
+    for f in etc/systemd/system/easyai-server.service etc/systemd/system/easyai-tdp.timer etc/systemd/system/easyai-tdp.service \
+             etc/systemd/system/multi-user.target.wants/easyai-server.service etc/systemd/system/easyai-server.service.d/override.conf \
+             etc/systemd/system/other.service usr/bin/easyai-server usr/bin/easy-code usr/bin/easyai-local usr/bin/other-tool \
+             usr/lib/easyai/libllama.so opt/easyai/piper/piper etc/ld.so.conf.d/easyai.conf etc/security/limits.d/easyai.conf \
+             etc/polkit-1/rules.d/50-easyai-services.rules etc/avahi/services/easyai.service etc/easyai/easyai.ini etc/easyai/api_key \
+             var/lib/easyai/models/ai.gguf var/lib/easyai/rag/note.md; do : > "$ut/r/$f"; done
+    ln -s /usr/bin/easy-code "$ut/r/usr/bin/ai"
+    printf 'x\0$ORIGIN/../lib/easyai\0x' > "$ut/r/usr/bin/llama-cli"       # put there by this installer
+    printf 'x\0/usr/lib/x86_64-linux-gnu\0x' > "$ut/r/usr/bin/llama-server"  # from a distribution package
+    echo 'GRUB_CMDLINE_LINUX_DEFAULT="quiet ttm.pages_limit=2883584 splash"' > "$ut/r/etc/default/grub"
+}
+urun() { PATH="$ut/s:$PATH" EASYAI_ROOT="$ut/r" bash "$script" "$@" > "$ut/out" 2>&1 < /dev/null; urc=$?; }
+ucalls() { grep -q -- "$1" "$ut/calls"; }
+gone() { local f; for f in "$@"; do [[ ! -e "$ut/r/$f" && ! -L "$ut/r/$f" ]] || return 1; done; }
+here_() { local f; for f in "$@"; do [[ -e "$ut/r/$f" ]] || return 1; done; }
+
+utree; urun --uninstall
+name="uninstall asks first";           check test "$urc" -ne 0
+name="uninstall: no answer, no change"; check here_ etc/systemd/system/easyai-server.service usr/bin/easyai-server var/lib/easyai/models/ai.gguf
+urun --uninstall --yes
+name="uninstall runs";                 check test "$urc" -eq 0
+name="uninstall: units gone";          check gone etc/systemd/system/easyai-server.service etc/systemd/system/easyai-tdp.timer etc/systemd/system/easyai-tdp.service etc/systemd/system/multi-user.target.wants/easyai-server.service etc/systemd/system/easyai-server.service.d
+name="uninstall: service stopped";     check ucalls 'systemctl disable --now easyai-server.service'
+name="uninstall: programs gone";       check gone usr/bin/easyai-server usr/bin/easy-code usr/bin/easyai-local usr/bin/ai usr/bin/llama-cli usr/lib/easyai opt/easyai
+name="uninstall: system hooks gone";   check gone etc/ld.so.conf.d/easyai.conf etc/security/limits.d/easyai.conf etc/polkit-1/rules.d/50-easyai-services.rules etc/avahi/services/easyai.service
+name="uninstall: GPU limit out of GRUB"; check grep -qx 'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"' "$ut/r/etc/default/grub"
+name="uninstall: GRUB menu renewed";   check ucalls '^update-grub'
+name="uninstall: foreign files stay";  check here_ usr/bin/other-tool usr/bin/llama-server etc/systemd/system/other.service
+name="uninstall keeps models";         check here_ var/lib/easyai/models/ai.gguf
+name="uninstall keeps settings+notes"; check here_ etc/easyai/easyai.ini etc/easyai/api_key var/lib/easyai/rag/note.md
+name="uninstall keeps the user";       check test "$(grep -c '^userdel' "$ut/calls")" = 0
+urun --uninstall --yes
+name="uninstall twice is no error";    check test "$urc" -eq 0
+name="uninstall twice says so";        check grep -q 'nothing was changed' "$ut/out"
+
+utree; rm "$ut/r/usr/bin/ai"; ln -s /usr/bin/other-tool "$ut/r/usr/bin/ai"; urun --uninstall-all
+name="uninstall-all asks first";       check test "$urc" -ne 0
+name="uninstall-all: no answer, models stay"; check here_ var/lib/easyai/models/ai.gguf etc/easyai/easyai.ini usr/bin/easyai-server
+urun --uninstall --uninstall-all --yes
+name="uninstall-all runs";             check test "$urc" -eq 0
+name="uninstall-all: models gone";     check gone var/lib/easyai etc/easyai
+name="uninstall-all: program gone";    check gone usr/bin/easyai-server usr/lib/easyai opt/easyai etc/systemd/system/easyai-server.service
+name="uninstall-all: user removed";    check ucalls '^userdel easyai'
+name="uninstall-all: an ai of another program stays"; check test -L "$ut/r/usr/bin/ai"
+name="uninstall-all: foreign files stay"; check here_ usr/bin/other-tool usr/bin/llama-server
+name="GPU memory default 27 in all";   check grep -q '^gtt_gb=27 ' "$script"
+name="GPU memory counts the BIOS share"; check grep -q 'gtt_borrow_gb=\$(( gtt_gb > gtt_bios_gb ? gtt_gb - gtt_bios_gb : 0 ))' "$script"
 exit $fail

@@ -907,11 +907,15 @@ Symptom: large model load → GPU hangs → `journalctl -k` shows
 
 Fix: increase the GTT page limit in your boot config (kernel param
 `amdgpu.gttsize` or `ttm.pages_limit`). The installer manages this
-for you — re-run with `--gtt N` (default **29 GiB**, was 28 in
-earlier installs) and reboot. Gustavo's MINISFORUM UM690L (Radeon
-680M, 32 GB system RAM) currently runs at `ttm.pages_limit=7602176`
-(29 GiB GTT) — leaves enough headroom for a Q5_K_M / MXFP4_MOE 30B
-MoE plus a 32k KV cache fully on the iGPU.
+for you — re-run with `--gtt N` and reboot. Since 2026-12-30 `N` is the
+memory the chip may use **in all**, default **27 GiB** (29 GiB of GTT
+before, 28 earlier): what the BIOS set aside for it plus what it borrows
+from Linux (`ttm.pages_limit`). The usual BIOS share of 0.5 GiB rounds to
+nothing, so there `--gtt 27` is a GTT of 27 GiB. On the 6900HX box `ai`
+the BIOS gives the chip 16 GiB and Linux keeps 15.5: 27 GiB in all is a
+GTT of 11 GiB (`ttm.pages_limit=2883584`), where a GTT of 27 would let
+the chip take every page Linux has. The installer's log line names the
+three numbers.
 
 Since 2026-05-12: re-running the installer with a **different**
 `--gtt` value now rewrites the existing `ttm.pages_limit=N` token in
@@ -1236,27 +1240,35 @@ when started from a stale copy elsewhere.
 
 ## 13. Uninstalling
 
-The installer doesn't ship an uninstaller (yet). Manual:
+The installer removes what it installed (since 2026-12-30). Both forms show
+what goes and what stays, then ask; `-y` / `--yes` skips the question, and a
+second run is no error.
 
 ```bash
-sudo systemctl disable --now easyai-server
-sudo rm /etc/systemd/system/easyai-server.service
-sudo rm -rf /etc/systemd/system/easyai-server.service.d
-sudo systemctl daemon-reload
-
-sudo rm -f /usr/bin/easyai-server /usr/bin/easyai-cli /usr/bin/easyai-local
-sudo rm -f /usr/bin/easyai-assistant /etc/systemd/system/easyai-assistant.service   # pre-2026-11-14 leftovers, if the installer never ran since
-sudo rm -rf /usr/lib/easyai/
-
-# data — back up first if you might want it back
-sudo rm -rf /var/lib/easyai/
-
-# config — same
-sudo rm -rf /etc/easyai/
-
-# user
-sudo userdel easyai
+scripts/install_easyai_server.sh --uninstall        # keeps models, settings and data
+scripts/install_easyai_server.sh --uninstall-all    # deletes those too
 ```
+
+| | `--uninstall` | `--uninstall-all` |
+|---|---|---|
+| `easyai-server.service` (stopped first), its drop-ins, `easyai-tdp.service` / `.timer`, the pre-2026-11-14 `easyai-assistant` / `easyai-tts-kokoro` units | removed | removed |
+| `/usr/bin/easyai-*`, `easy-code`, `ai` (while it points at easy-code), the `llama-*` tools this installer put there | removed | removed |
+| `/usr/lib/easyai/`, `/opt/easyai/` (piper, onnxruntime) | removed | removed |
+| `/etc/avahi/services/easyai.service`, `/etc/security/limits.d/easyai.conf`, `/etc/ld.so.conf.d/easyai.conf`, the polkit rule, `/etc/sysctl.d/60-easyai-swap.conf` | removed | removed |
+| `ttm.pages_limit` in `/etc/default/grub` (the GPU memory limit; back to the kernel's default at the next restart) | removed | removed |
+| `/var/lib/easyai/` — **models**, RAG notes, workspace, voices | **kept** | **deleted** |
+| `/etc/easyai/` — `easyai.ini`, API key, `system.txt`, TLS files | **kept** | **deleted** |
+| the user and group `easyai` (they own the kept files) | kept | removed |
+
+Never touched, because other programs use them: system packages, the ROCm
+SDK and `/etc/profile.d/rocm.sh`, the hostname, the swap setting,
+`/usr/local/bin/ryzenadj`, and the source folders (`~/opt/easyai`,
+`~/opt/llama.cpp`, `~/opt/whisper.cpp`). A `llama-*` binary from a
+distribution package stays: only files that carry this installer's library
+path (`$ORIGIN/../lib/easyai`) are removed.
+
+After `--uninstall`, installing again finds the kept models, settings and
+notes: run the installer with `--no-model`.
 
 ### Lemonade Server (installed by the installer until 2026-11-21)
 
@@ -1294,6 +1306,23 @@ The unit's `-m` arg points at a symlink. If broken, re-symlink:
 sudo -u easyai ln -sfn /path/to/your.gguf /var/lib/easyai/models/current.gguf
 sudo systemctl restart easyai-server
 ```
+
+### Service will not start: "missing /usr/lib/easyai/libllama-common.so.0"
+
+The unit checks that the engine's library is there before it starts. Units
+written before 2026-12-30 looked for the fixed name `libllama-common.so.0`,
+while llama.cpp from the 2026-12-19 pin on builds `libllama-common.so.1`.
+Run the installer once more (`--upgrade` is enough): it now takes the name
+from the installed library and rewrites the unit.
+
+### A model fails to load and the journal says "did not fit"
+
+Look a few lines up in the journal. If it shows
+`gguf_init_from_reader: tensor '…' of type NN ((null))`, the file uses a
+tensor type this llama.cpp does not know (seen 2026-12-30: type 65 in an
+IQ1_M of Qwen 3.8 Flash 177B). No memory setting helps; take another
+quantization of the same model. The "did not fit" in the `[easyai] memory`
+line is wrong in that case (open).
 
 ### "Permission denied" writing to `--sandbox`
 
