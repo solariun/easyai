@@ -1014,6 +1014,40 @@ struct Engine::Impl {
     std::string piece_of(llama_token id) {
         return common_token_to_piece(ctx(), id, /*special=*/kept_tokens.count(id) > 0);
     }
+
+    // The text generated in the current turn, each piece with the id of its
+    // token. With a model loaded, llama.cpp's chat parser matches markers
+    // such as "</think>" and "<tool_call>" by token id, so that the same
+    // characters written as plain text are not taken for the marker. Parsed
+    // without ids, a reply is answer text only: no thinking, no tool calls.
+    common_chat_input generated_input;
+
+    // `text` as parser input, with the token ids the vocabulary gives it.
+    common_chat_input parser_input(const std::string & text) const {
+        if (!model()) return common_chat_input(text);
+        return common_chat_input_tokenize(llama_model_get_vocab(model()), text);
+    }
+
+    // Parser settings for `p`: the PEG parser built with the template and
+    // the generation prompt, which the parser reads in front of the reply.
+    common_chat_parser_params parser_params_for(const common_chat_params & p) const {
+        common_chat_parser_params pp(p);
+        pp.parser            = p.parser;
+        pp.generation_prompt = parser_input(p.generation_prompt);
+        return pp;
+    }
+
+    // Text of one generated token: recorded for the parser and sent to the
+    // stream callbacks.
+    std::string emit_piece(llama_token id) {
+        std::string piece = piece_of(id);
+        common_chat_input chunk;
+        chunk.append(piece, id);
+        generated_input.append(chunk);
+        if (on_token) on_token(piece);
+        if (on_parser_chunk && !piece.empty()) on_parser_chunk(chunk);
+        return piece;
+    }
     // Reasoning extraction format for render(). Default AUTO (≡ DEEPSEEK
     // for templates that support it). Overridden by Engine::reasoning_format.
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_AUTO;
@@ -1039,6 +1073,7 @@ struct Engine::Impl {
     bool         last_was_ctx_full      = false;
 
     TokenCallback    on_token;
+    ParserChunkCallback on_parser_chunk;
     ToolCallback     on_tool;
     HopResetCallback         on_hop_reset;
     IncompleteRetryCallback  on_incomplete_retry;
@@ -1254,9 +1289,7 @@ struct Engine::Impl {
             // Emit `last_id` to the caller. We do this BEFORE adding it
             // to the next batch so streaming sees tokens as they're
             // accepted, not buffered.
-            std::string piece = piece_of(last_id);
-            raw += piece;
-            if (on_token) on_token(piece);
+            raw += emit_piece(last_id);
             ++generated;
             if (budget > 0 && generated >= budget) break;
             if (n_past_inout + 1 >= n_ctx) {
@@ -1390,9 +1423,7 @@ struct Engine::Impl {
                     // EOG mid-draft → emit nothing past it and stop.
                     return raw;
                 }
-                std::string p = piece_of(id);
-                raw += p;
-                if (on_token) on_token(p);
+                raw += emit_piece(id);
                 ++generated;
                 if (budget > 0 && generated >= budget) {
                     last_id = id;
@@ -1408,6 +1439,7 @@ struct Engine::Impl {
     // Generate tokens until EOG, tool-call grammar trigger, or max_new_tokens.
     // Returns the raw assistant text (may contain tool-call syntax).
     std::string generate_until_done(int & n_past_inout) {
+        generated_input = common_chat_input();
         if (spec_active) {
             return generate_until_done_spec(n_past_inout);
         }
@@ -1438,9 +1470,7 @@ struct Engine::Impl {
 
             if (llama_vocab_is_eog(vocab, id)) break;
 
-            std::string piece = piece_of(id);
-            raw += piece;
-            if (on_token) on_token(piece);
+            raw += emit_piece(id);
 
             ++generated;
             if (budget > 0 && generated >= budget) break;
@@ -1462,16 +1492,17 @@ struct Engine::Impl {
 
     // Parse model output into a structured chat message according to the
     // current chat template (handles native + PEG tool-call formats).
-    // chat_params.parser is the PEG arena built with the template (reasoning
-    // and tool-call rules included); copy it into the parser params.
+    // The parser gets the reply with its token ids (see generated_input);
+    // text that did not come from the last generation is tokenized again.
     common_chat_msg parse_assistant(const std::string & raw, const common_chat_params & p) {
-        common_chat_parser_params pp(p);
-        pp.parser = p.parser;
+        const common_chat_parser_params pp = parser_params_for(p);
+        const common_chat_input input =
+            generated_input.text == raw ? generated_input : parser_input(raw);
         // 1) Try the official parser first.
         common_chat_msg msg;
         bool parser_threw = false;
         try {
-            msg = common_chat_parse(common_chat_input(raw), /*is_partial=*/false, pp);
+            msg = common_chat_parse(input, /*is_partial=*/false, pp);
         } catch (const std::exception & e) {
             const size_t tail = std::min<size_t>(600, raw.size());
             std::fprintf(stderr,
@@ -2073,6 +2104,7 @@ Engine & Engine::reasoning_effort(const std::string & level) {
 Engine & Engine::add_tool(Tool t)               { p_->tools.push_back(std::move(t)); return *this; }
 Engine & Engine::clear_tools()                  { p_->tools.clear(); return *this; }
 Engine & Engine::on_token(TokenCallback cb)         { p_->on_token     = std::move(cb); return *this; }
+Engine & Engine::on_parser_chunk(ParserChunkCallback cb) { p_->on_parser_chunk = std::move(cb); return *this; }
 Engine & Engine::on_tool(ToolCallback cb)           { p_->on_tool      = std::move(cb); return *this; }
 Engine & Engine::on_hop_reset(HopResetCallback cb)  { p_->on_hop_reset = std::move(cb); return *this; }
 Engine & Engine::on_incomplete_retry(IncompleteRetryCallback cb) {
@@ -2748,8 +2780,9 @@ std::string Engine::chat_continue() {
             // shows an empty bubble.  We feed it as a single chunk —
             // the partial parser appends it after any prior <think>…
             // </think> block so it parses cleanly as content.
-            if (p_->on_token && !msg.content.empty()) {
-                p_->on_token(msg.content);
+            if (!msg.content.empty()) {
+                if (p_->on_token) p_->on_token(msg.content);
+                if (p_->on_parser_chunk) p_->on_parser_chunk(p_->parser_input(msg.content));
             }
         }
 
@@ -3011,6 +3044,10 @@ std::string Engine::model_path()    const { return p_->params.model.path; }
 ::common_chat_params Engine::chat_params_for_current_state(bool add_generation_prompt) const {
     if (!p_->loaded || !p_->templates) return {};
     return p_->render(add_generation_prompt);
+}
+
+::common_chat_parser_params Engine::parser_params_for(const ::common_chat_params & p) const {
+    return p_->parser_params_for(p);
 }
 
 Engine::PerfData Engine::perf_data() const {

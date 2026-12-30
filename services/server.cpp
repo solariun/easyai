@@ -2169,6 +2169,17 @@ static void handle_chat_sync(ServerCtx & ctx, ChatRequest & req,
     // between turns; the sync path stays consistent for free).
     ctx.engine.clear_cancel();
 
+    // A streamed request leaves its callbacks on the engine, and they point
+    // into that request's handler, which has returned. Drop them, so that
+    // this request does not call into it.
+    ctx.engine.on_token(nullptr);
+    ctx.engine.on_parser_chunk(nullptr);
+    ctx.engine.on_tool(nullptr);
+    ctx.engine.on_hop_reset(nullptr);
+    ctx.engine.on_incomplete_retry(nullptr);
+    ctx.engine.on_prompt_eval(nullptr);
+    ctx.engine.on_prompt_progress(nullptr);
+
     try {
         if (req.client_tools) {
             // Only push the user message when this is a fresh turn — when
@@ -2347,10 +2358,12 @@ static void handle_chat_stream(ServerCtx & ctx,
             }
             // The PEG arena carries the template's reasoning and tool-call
             // rules; an empty arena makes common_chat_parse content-only.
-            common_chat_parser_params parser_params(chat_p);
-            parser_params.parser = chat_p.parser;
+            // The parser matches "</think>" and "<tool_call>" by token id,
+            // so the reply is collected with its ids (on_parser_chunk).
+            const common_chat_parser_params parser_params =
+                ctx.engine.parser_params_for(chat_p);
 
-            std::string accumulated;
+            common_chat_input accumulated;
             common_chat_msg prev_msg;
             prev_msg.role = "assistant";
             const bool drop_thinking = ctx.no_think;
@@ -2436,11 +2449,12 @@ static void handle_chat_stream(ServerCtx & ctx,
                 }
             };
 
-            ctx.engine.on_token([&](const std::string & piece) {
-                accumulated += piece;
+            ctx.engine.on_token(nullptr);
+            ctx.engine.on_parser_chunk([&](const common_chat_input & chunk) {
+                accumulated.append(chunk);
                 common_chat_msg new_msg;
                 try {
-                    new_msg = common_chat_parse(common_chat_input(accumulated),
+                    new_msg = common_chat_parse(accumulated,
                                                 /*is_partial=*/true,
                                                 parser_params);
                 } catch (const std::exception &) {
@@ -2569,7 +2583,7 @@ static void handle_chat_stream(ServerCtx & ctx,
                 emit_data(safe_dump(delta));
 
                 // Reset incremental-parse state for the next iteration.
-                accumulated.clear();
+                accumulated = common_chat_input();
                 prev_msg = common_chat_msg{};
                 prev_msg.role = "assistant";
             });
@@ -2581,7 +2595,7 @@ static void handle_chat_stream(ServerCtx & ctx,
             // diff'd from a clean baseline instead of being concatenated to
             // the discarded turn's reasoning.
             ctx.engine.on_hop_reset([&]() {
-                accumulated.clear();
+                accumulated = common_chat_input();
                 prev_msg = common_chat_msg{};
                 prev_msg.role = "assistant";
             });
@@ -2849,7 +2863,7 @@ static void handle_chat_stream(ServerCtx & ctx,
             // Final non-partial parse to flush any reasoning/content the
             // partial parses may have held back due to incomplete tags.
             try {
-                auto final_msg = common_chat_parse(common_chat_input(accumulated),
+                auto final_msg = common_chat_parse(accumulated,
                                                    /*is_partial=*/false,
                                                    parser_params);
                 final_msg.role = "assistant";
@@ -3177,7 +3191,7 @@ static void handle_chat_stream(ServerCtx & ctx,
                     content_bytes_emitted, accumulated.size(),
                     tool_calls.size(),
                     content_text_emitted.c_str(),
-                    accumulated.c_str());
+                    accumulated.text.c_str());
                 if (!tool_calls.empty()) {
                     std::fputs("----- TOOL CALLS -----\n", fp);
                     for (size_t i = 0; i < tool_calls.size(); ++i) {

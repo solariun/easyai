@@ -34,7 +34,9 @@
 // return one without forcing every easyai::Engine consumer to include the
 // hefty common/chat.h.  Callers that actually use the result include it
 // themselves.
+struct common_chat_input;
 struct common_chat_params;
+struct common_chat_parser_params;
 struct common_chat_templates;
 struct common_chat_templates_inputs;
 
@@ -42,6 +44,12 @@ namespace easyai {
 
 using TokenCallback    = std::function<void(const std::string & piece)>;
 using ToolCallback     = std::function<void(const ToolCall &, const ToolResult &)>;
+// The same stream as TokenCallback, as input for llama.cpp's chat parser: the
+// text of each piece together with the id of the token it came from. With a
+// model loaded, the parser tells a real "</think>" or "<tool_call>" token from
+// the same characters written as plain text by that id; text without ids is
+// parsed as answer text only.
+using ParserChunkCallback = std::function<void(const ::common_chat_input & chunk)>;
 // Fires at the start of every multi-hop iteration AFTER the first.
 // Streaming layers register this to drop their per-turn accumulators
 // (e.g. the running raw-text buffer + previous parsed message used to
@@ -337,6 +345,7 @@ class Engine {
 
     // ---------------- callbacks --------------------------------------------
     Engine & on_token            (TokenCallback             cb);
+    Engine & on_parser_chunk     (ParserChunkCallback       cb);
     Engine & on_tool             (ToolCallback              cb);
     Engine & on_hop_reset        (HopResetCallback          cb);
     Engine & on_incomplete_retry (IncompleteRetryCallback   cb);
@@ -532,6 +541,11 @@ class Engine {
     // Returns a global-namespace common_chat_params (fully qualified to
     // dodge ADL into our own easyai:: namespace).
     ::common_chat_params chat_params_for_current_state(bool add_generation_prompt = true) const;
+
+    // Parser settings for `p`: the template's PEG parser and its generation
+    // prompt with token ids. Parse what on_parser_chunk delivers with these;
+    // the two belong together.
+    ::common_chat_parser_params parser_params_for(const ::common_chat_params & p) const;
 
    private:
     struct Impl;

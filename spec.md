@@ -330,9 +330,59 @@ self-gate on their flags:
   it the answer is empty). Checked on the installed server with Qwen4 35B
   and its Coder build, streamed: thinking in `reasoning_content`, clean
   `content`, `incomplete: false`.
-- Open: non-streamed replies keep the thinking inline in `content`
-  (`<think>…</think>`), as they did before for models whose markers are
-  ordinary tokens.
+- Keeping the marker in the text is needed but not enough: the parser also
+  needs the token ids. See "Token ids for the chat parser" below.
+
+## Token ids for the chat parser (AUTHORITATIVE — 2026-12-30)
+
+- With a model loaded, `common_chat_templates_init` gives the template the
+  vocabulary's special tokens (`common_peg_tokens`), and the PEG parser that
+  `common_chat_templates_apply` builds matches each special marker as a
+  **token** (`Token(</think>, id)`), not as text. Its input is a
+  `common_chat_input`: the text plus, for the first byte of every token, that
+  token's id. Text without ids (`common_chat_input(std::string)`) can never
+  match such a marker: the whole reply comes back as `content`, with the
+  generation prompt (`<think>`) in front.
+- Rule: every parse of model output gets the ids.
+  - `Engine::Impl::emit_piece()` is the one place a generated token becomes
+    text. It appends text and id to `generated_input`, calls `on_token`
+    (text) and `on_parser_chunk` (text with id).
+  - `Engine::Impl::parse_assistant()` parses `generated_input`. If the text
+    it is given is not the last generation, it tokenizes that text again
+    (`common_chat_input_tokenize`).
+  - `Engine::parser_params_for(p)` returns the parser settings: the PEG
+    arena of `p` and the generation prompt, tokenized. The server uses it
+    with the chunks from `on_parser_chunk` for its incremental parse.
+  - Text the engine writes itself into the stream (reasoning shown as the
+    answer after the retry budget) is tokenized before it goes to
+    `on_parser_chunk`.
+- Why not tokenize the collected text again on every parse: it would work,
+  but it costs a tokenizer run per generated token, and it takes marker
+  characters the model wrote as plain text for the marker — the mistake the
+  ids exist to prevent.
+- `on_token` stays as it is (text only) for callers that print or filter
+  text. A caller that parses must use `on_parser_chunk`.
+- The recovery passes in `parse_assistant` (Qwen/Hermes shapes, markdown
+  markers, bare tags) stay: they are for output the parser rejects. For
+  well-formed Qwen4 calls they no longer run.
+- Non-streamed replies: `content` is the parsed answer. The thinking is not
+  returned (no `reasoning_content` field in that reply). Open.
+- Callback lifetime: the streamed handler's callbacks capture its locals and
+  stay on the engine after it returns. `handle_chat_sync` clears all of them
+  before it generates. Open: the streamed handler itself does not clear them
+  when it ends; the next request replaces or clears them.
+- Proven: unit test on the real Qwen4 template with special tokens set
+  (with ids: thinking, answer and tool call split, nothing of the call in
+  `content` at any cut while streaming; without ids: no tool call, markup in
+  `content`).
+  Installed server, Qwen4 35B Coder: streamed turn with 4 tool calls over 4
+  hops, no markup in `content`, hop log `reasoning=863 tool_calls=2` from the
+  parser itself; non-streamed request right after it answered cleanly.
+- Open: the Qwen4 PEG parser accepts a call's parameters only in the order
+  of the tool's schema. A call in another order comes back with no tool call
+  and empty content; the Hermes recovery pass in `parse_assistant` then
+  extracts it (logged as "recovered … from malformed output"). Nothing leaks
+  into `content`, in the stream or in the final message.
 
 ## Reasoning-effort fallback ladder (AUTHORITATIVE — 2026-10-04)
 

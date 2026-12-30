@@ -64,8 +64,9 @@ can link `libeasyai-cli` without touching llama.cpp at all.
 ### What changed since the original v0 plan
 
 * **Streaming is in.** The HTTP layer now mirrors `llama-server`'s
-  incremental pipeline: every generated token is fed to
-  `common_chat_parse(text, is_partial=true, parser_params)`,
+  incremental pipeline: every generated token is fed, with its token id
+  (`Engine::on_parser_chunk`, see spec.md "Token ids for the chat parser"),
+  to `common_chat_parse(input, is_partial=true, parser_params)`,
   diffed against the previous parsed message via
   `common_chat_msg_diff::compute_diffs()`, and emitted as standard
   OpenAI-shape SSE deltas (`delta.reasoning_content` /
@@ -225,7 +226,8 @@ A third entry point is used by streaming requests:
 * `Engine::chat_continue()` — same multi-hop loop as `chat()` but assumes
   the user message is *already* the last entry in history. Required because
   the server pushes the user message first, then renders
-  `chat_params_for_current_state()` to wire the parser, *then* calls into
+  `chat_params_for_current_state()` and `parser_params_for()` to wire the
+  parser, *then* calls into
   the engine. Splitting the entry points avoids the user message being
   pushed twice.
 

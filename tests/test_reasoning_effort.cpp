@@ -2,6 +2,7 @@
 // Renders real Jinja templates through llama.cpp without loading a model.
 #include "easyai/engine.hpp"
 #include "chat.h"
+#include "peg-parser.h"
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -69,10 +70,10 @@ int main(int argc, char ** argv) {
         CHECK(easyai::tokens_kept_in_text({}, tokenize).empty());
     }
     {   // The real Qwen4 chat template (tests/fixtures/qwen4_chat_template.jinja,
-        // taken unchanged from the Qwen4-35B-A3B GGUF, Apache-2.0). It opens
-        // the thinking itself and Qwen4 marks "</think>" as a control token.
-        // llama.cpp must name that marker among the tokens to keep, and with
-        // the marker in the text its parser must split thinking from answer.
+        // taken unchanged from the Qwen4-35B-A3B GGUF, Apache-2.0), set up the
+        // way a loaded model sets it up: the vocabulary's special tokens are
+        // known to the template, and llama.cpp's parser then matches
+        // "</think>" and "<tool_call>" by token id, not by their characters.
         std::string tmpl;
         if (std::FILE * fp = std::fopen(fixture, "rb")) {
             char buf[4096]; size_t n;
@@ -81,27 +82,107 @@ int main(int argc, char ** argv) {
         }
         CHECK(!tmpl.empty());
         if (!tmpl.empty()) {
+            // The two think ids are Qwen4's; the others only have to differ.
+            const std::map<std::string, llama_token> special = {
+                {"<think>", 248068}, {"</think>", 248069},
+                {"<tool_call>", 248058}, {"</tool_call>", 248059},
+                {"<|im_start|>", 248045}, {"<|im_end|>", 248046},
+            };
+            // What the engine hands the parser: every piece with its token id.
+            auto with_ids = [&special](const std::string & text) {
+                common_chat_input in;
+                for (size_t i = 0; i < text.size();) {
+                    bool marker = false;
+                    for (const auto & kv : special) {
+                        if (text.compare(i, kv.first.size(), kv.first) == 0) {
+                            in.append(kv.first, kv.second);
+                            i += kv.first.size();
+                            marker = true;
+                            break;
+                        }
+                    }
+                    if (!marker) in.append(std::string(1, text[i++]), 7);
+                }
+                return in;
+            };
+
             auto t = common_chat_templates_init(nullptr, tmpl);
+            common_peg_tokens vocab_specials;
+            for (const auto & kv : special) {
+                vocab_specials.ids.emplace(kv.first, kv.second);
+                vocab_specials.tokens.emplace(
+                    kv.second, common_peg_token{kv.first, LLAMA_TOKEN_ATTR_CONTROL});
+            }
+            common_chat_templates_set_specials(t.get(), vocab_specials);
+
             auto in = inputs();
             in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+            common_chat_tool search;
+            search.name        = "search_web";
+            search.description = "Search the web";
+            search.parameters  = R"({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]})";
+            in.tools       = {search};
+            in.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
             const common_chat_params p = common_chat_templates_apply(t.get(), in);
-            bool has_close = false;
-            for (const auto & tok : p.preserved_tokens) if (tok == "</think>") has_close = true;
+            bool has_close = false, has_call = false;
+            for (const auto & tok : p.preserved_tokens) {
+                if (tok == "</think>")    has_close = true;
+                if (tok == "<tool_call>") has_call  = true;
+            }
             CHECK(has_close);
+            CHECK(has_call);
             const std::string prompt = p.prompt.str();
             CHECK(prompt.size() > 7 && prompt.compare(prompt.size() - 7, 7, "<think>") == 0);
 
             common_chat_parser_params pp(p);
-            pp.parser = p.parser;
+            pp.parser            = p.parser;
+            pp.generation_prompt = with_ids(p.generation_prompt);
+
             const common_chat_msg ok = common_chat_parse(
-                common_chat_input("It is a greeting.</think>Hello! Good to see you."), false, pp);
+                with_ids("It is a greeting.</think>Hello! Good to see you."), false, pp);
             CHECK(ok.reasoning_content == "It is a greeting.");
             CHECK(ok.content == "Hello! Good to see you.");
-            // What the engine produced before the fix: the marker dropped,
-            // so the whole reply counted as thinking and the answer was empty.
-            const common_chat_msg lost = common_chat_parse(
-                common_chat_input("It is a greeting.Hello! Good to see you."), false, pp);
-            CHECK(lost.content.empty());
+
+            // Thinking, then a tool call, as Qwen4 writes it.
+            const std::string reply =
+                "Let me search.</think><tool_call>\n<function=search_web>\n"
+                "<parameter=query>\nkernel ioctl\n</parameter>\n</function>\n</tool_call>";
+            const common_chat_msg call = common_chat_parse(with_ids(reply), false, pp);
+            CHECK(call.reasoning_content == "Let me search.");
+            CHECK(call.content.empty());
+            CHECK(call.tool_calls.size() == 1);
+            if (call.tool_calls.size() == 1) {
+                CHECK(call.tool_calls[0].name == "search_web");
+                CHECK(call.tool_calls[0].arguments.find("kernel ioctl") != std::string::npos);
+            }
+            // While it streams, no part of the tool call may show as answer text.
+            bool leaked = false;
+            for (size_t cut = 1; cut <= reply.size(); ++cut) {
+                // cut only between whole tokens: a marker is one token
+                bool inside_marker = false;
+                for (const auto & kv : special) {
+                    for (size_t at = reply.find(kv.first); at != std::string::npos;
+                         at = reply.find(kv.first, at + 1)) {
+                        if (cut > at && cut < at + kv.first.size()) inside_marker = true;
+                    }
+                }
+                if (inside_marker) continue;
+                try {
+                    const common_chat_msg part = common_chat_parse(
+                        with_ids(reply.substr(0, cut)), true, pp);
+                    if (!part.content.empty()) leaked = true;
+                } catch (const std::exception &) { /* waits for more text */ }
+            }
+            CHECK(!leaked);
+
+            // The same reply without token ids — what the engine handed over
+            // before the fix: no thinking, no tool call, all of it answer text.
+            common_chat_parser_params text_only(p);
+            text_only.parser = p.parser;
+            const common_chat_msg lost = common_chat_parse(common_chat_input(reply), false, text_only);
+            CHECK(lost.tool_calls.empty());
+            CHECK(lost.reasoning_content.empty());
+            CHECK(lost.content.find("<tool_call>") != std::string::npos);
         }
     }
     {   // max → xhigh (nearest lower neighbour), cached

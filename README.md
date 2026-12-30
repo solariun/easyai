@@ -217,6 +217,68 @@ A running log of user-facing changes. Latest first — keep this list
 current as features land so anyone returning to the repo (or
 landing on it for the first time) sees what shipped recently.
 
+### 2026-12-30 — tool calls no longer show up as the answer (token ids for the parser)
+
+In the web UI a Qwen4 tool call was printed as raw text in the answer
+(`<tool_call> <function=search_web> …`). The tools did run, but only because
+easyai's own repair pass picked the calls out of the text afterwards.
+
+Cause: with a model loaded, llama.cpp's chat parser recognises the markers
+`</think>`, `<tool_call>` and `</tool_call>` by **token id**, not by their
+characters, so that the same characters written as plain text are not taken
+for a marker. easyai handed the parser the reply as plain text, without ids.
+The parser then read every reply as answer text only: no thinking, no tool
+calls. This held for every model whose markers are special tokens, since the
+llama.cpp pin of 2026-12-19.
+
+Now the engine keeps the id of every generated token next to its text and
+gives both to the parser — in the engine's own parse of a finished turn and
+in the server's stream (`Engine::on_parser_chunk`,
+`Engine::parser_params_for`). Decision and details: [`spec.md`](spec.md),
+"Token ids for the chat parser".
+
+What changes for a user:
+
+- Streamed: a tool call shows in the Reasoning box as before and no longer in
+  the answer.
+- Not streamed (`"stream": false`): `content` is the answer alone. The
+  thinking is no longer at its start as `<think>…</think>`; a non-streamed
+  reply does not return the thinking at all.
+- The server log line `recovered N tool call(s) from malformed output` no
+  longer appears for well-formed Qwen4 calls.
+
+Also fixed on the way: a non-streamed request that followed a streamed one
+called the streamed request's callbacks, which point into a handler that has
+already returned. The non-streamed path now clears them first.
+
+Correction to the entry below: its test ran the parser without a model's
+vocabulary, where markers are matched by their characters, so it passed
+while the installed server behaved differently. There the thinking was split
+off by a safety net in the server's stream, not by the parser. The test now
+sets the special tokens the way a loaded model does.
+
+Proven: `tests/test_reasoning_effort.cpp` on the real Qwen4 template, with
+special tokens set — with ids the reply splits into thinking, answer and
+tool call, and while it streams no part of the call shows as answer text;
+without ids the same reply has no tool call and the markup is in `content`
+(the fault, reproduced). All 9 test groups pass.
+
+Proven on the installed server with the Qwen4 35B Coder build: a streamed
+request that needs tools ran 4 tool calls over 4 hops; the answer (156
+characters) held no tool-call or think markup, the thinking came as
+`reasoning_content`, `incomplete: false`. The server log shows the parser's
+own result per hop (`reasoning=863 tool_calls=2`, …) where it showed
+`reasoning=0` and "recovered … from malformed output" before. A non-streamed
+"hello there" right after it returned `Hello! How can I help you today?`
+with no tag; the service did not restart. Not checked by eye in the browser.
+
+Open: llama.cpp's parser drops a Qwen4 tool call whose parameters are not in
+the order of the tool's schema (seen once in that run: `format`, `limit`,
+`url` for `fetch_web`; reproduced offline). easyai's repair pass then picks
+the call up, it runs, and nothing shows in the answer — but the log line
+"recovered 1 tool call(s) from malformed output" still appears for such a
+call.
+
 ### 2026-12-30 — Qwen4: thinking no longer shows up as the answer
 
 With Qwen4 models every reply came out as one block starting with `<think>`,
@@ -237,9 +299,8 @@ the generated text".
 
 Proven on the installed server with Qwen4 35B and the Qwen4 35B Coder build:
 a streamed "hello there" now delivers the thinking as `reasoning_content`,
-the answer as `content` with no tag in it, and `incomplete: false`. Open: a
-non-streamed reply (`"stream": false`) still carries the thinking inline as
-`<think>…</think>` at the start of `content`, for every model.
+the answer as `content` with no tag in it, and `incomplete: false`. The non-streamed reply
+that still carried the thinking inline is fixed by the entry above.
 
 ### 2026-12-30 — installer: `--uninstall`, `--uninstall-all`, GPU memory 27 GiB in all
 
