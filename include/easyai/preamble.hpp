@@ -121,6 +121,17 @@ struct Options {
     // so the full "Be visual" rules in the static prompt are not forgotten
     // behind the datetime / knowledge / citation blocks.
     bool visual_ui = false;
+
+    // (Last on purpose: callers fill this struct by position.)
+    // How exact the date/time block is: "second" (the date and the time with
+    // seconds — every build gives another text), "minute", or "day" (the
+    // date, the weekday and the time zone; the time of day is left to the
+    // `datetime` tool). The text is part of the system message, which is
+    // the start of every prompt: only "day" lets a server keep what the
+    // model has already read from one request to the next
+    // (easyai/prompt_reuse.hpp). A program that builds the preamble once
+    // per session keeps "second".
+    std::string datetime_precision = "second";
 };
 
 // Build the AUTHORITATIVE preamble. Returns a string that should

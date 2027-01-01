@@ -294,6 +294,15 @@ class Engine {
     // in the GPU cache nor in RAM are queued as one large read each.
     Engine & expert_prefetch(bool on = true);
 
+    // Prompt reuse (default on): the model's memory is kept from one
+    // request to the next and compared token by token with the new prompt;
+    // only what differs is read. For a model whose memory cannot be cut
+    // back (hybrid / recurrent / sliding window) a small checkpoint is
+    // saved after the fixed part of the prompt and after the last message.
+    // off = replace_history() empties the memory, every request reads its
+    // whole prompt (the behaviour before 2027-01-01). spec.md "Prompt reuse".
+    Engine & prompt_reuse(bool on = true);
+
     // ---------------- reasoning / thinking ----------------------------------
     // Toggle the chat-template `enable_thinking` flag (used by Qwen3, R1,
     // etc.). Default ON: the model sees thinking as enabled and may emit

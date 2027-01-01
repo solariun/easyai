@@ -2508,6 +2508,15 @@ memory_mode      = auto
 expert_cache     = auto
 #no_expert_prefetch = on
 
+# Prompt reuse (default on): the model keeps what it has read, and a new
+# request reads only what differs from it — the question, not the system
+# text and tool list before it. no_prompt_reuse = on empties the model's
+# memory at every request, as before 2027. It needs a system text that
+# does not change: [SERVER] datetime_precision = day (the default) writes
+# the date without the time of day; minute or second bring the time back
+# and with it a full read at each request.
+#no_prompt_reuse  = on
+
 # RoPE / YaRN context extension — required when ctx exceeds the model's
 # native training context. "yarn" scaling with rope_freq_scale=4 and
 # yarn_orig_ctx=131072 stretches a 128K-trained model to the 512K

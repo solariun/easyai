@@ -648,7 +648,8 @@ Notes on the table:
    instead of the slice by position in `Engine::generate()`, and for the
    hybrid models (Qwen4, Nemotron), whose recurrent state cannot be cut
    back, a saved state at the end of the fixed part
-   (`llama_state_seq_get_data` / `set_data`).
+   (`llama_state_seq_get_data` / `set_data`). **Done on 2027-01-01** —
+   "Prompt reuse" below.
 4. **MTP is broken** (its speed could not be read — see the note under
    the table). Second request: "common_speculative_process failed feeding
    prompt" — the draft context is not cleared when the conversation memory
@@ -998,12 +999,248 @@ failed.
 call), and a real crash loop on the installed unit (only on the
 throwaway unit).
 
+### 2027-01-01 — prompt reuse: a request reads only what differs from what the model has read
+
+**What was wrong.** Every request read its whole prompt from zero. The
+system text and the tool list are about 3 900 tokens: on this box 56 s
+on the GPU (110 s on the CPU) before the first token of *every* answer,
+also of the second question in the same conversation. Three things
+caused it, and each alone was enough:
+
+1. The server emptied the model's memory before each request
+   (`reset_engine_defaults()` → `clear_history()`, and again in
+   `replace_history()`).
+2. The system message changed at every request: `src/preamble.cpp` wrote
+   the time with seconds near its start.
+3. The block with the tool catalogue (`build_session_info`) was in the
+   system message of the first turn only. So the second turn's prompt
+   differed from the first from that point on — and from the second turn
+   on the model no longer had that block at all (the comment said it
+   "remains in the rolling history"; it did not, the system message is
+   built again per request).
+
+And the engine could not have reused anything: `Engine::generate()` cut
+the part to read off *by position* (`all[n_past:]`), which is right only
+when the new prompt starts with exactly the tokens in the memory.
+
+**Rules.**
+
+- The engine keeps a record of the tokens in the model's memory
+  (`Impl::spec_prompt`, now kept on every path: the prompt after it is
+  fed, each generated token after it is decoded). `generate()` trusts it
+  only when its size is the memory's; otherwise the memory is emptied.
+- `generate()` tokenizes the whole prompt and compares it with the record
+  token by token (`easyai::prompt_reuse::keep_count`; at least the last
+  token is always read again, the model needs one to continue from).
+- When the memory holds more than the two share:
+  - a model that can be cut back (attention only, or a sliding window
+    that still covers the point — `can_cut_back`) is cut back there
+    (`llama_memory_seq_rm`);
+  - a model that cannot (hybrid: Qwen4, Nemotron, Mistral 5; recurrent;
+    sliding window) gets a **checkpoint** put back: the part of the state
+    that cannot be cut back (`llama_state_seq_get_data_ext` /
+    `set_data_ext` with `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`, the way
+    llama.cpp's own server does it), then the attention part is cut to
+    the checkpoint's position;
+  - nothing usable → the memory is emptied and the whole prompt is read.
+- Two checkpoints, saved while the prompt is fed (the feed stops at those
+  two points — `feed_stops`):
+  - **after the fixed part**: what the prompt shares with a rendering of
+    the same leading system messages followed by a different first
+    message. That is the system text and the tool list the template
+    writes with it. A new conversation resumes here.
+  - **after the last message**: the prompt without the part that opens
+    the model's turn. The same conversation going on resumes here and
+    reads the model's last reply and the new message.
+- A checkpoint is valid only while the memory still holds the tokens it
+  was taken after: `clear_memory()` drops both, a cut-back drops any that
+  lies after the new end.
+- `replace_history()` and the server's per-request reset no longer empty
+  the memory. `clear_history()`, `reset()` and `clear_kv()` still do.
+  The two retry paths in `chat_continue()` no longer empty it either:
+  the retry keeps the prompt and drops only the failed reply.
+- Server: the session block is in the system message of **every** turn;
+  the date block has a precision, `[SERVER] datetime_precision = day |
+  minute | second`, default **day** (date, weekday, time zone; the text
+  tells the model to call the `datetime` tool for the time of day).
+  `easyai::preamble::Options::datetime_precision` defaults to `second`,
+  so a program that builds the preamble once per session is unchanged.
+- Off switch: `[ENGINE] no_prompt_reuse = on` (`--no-prompt-reuse`,
+  `Engine::prompt_reuse(false)`): the memory is emptied at every request
+  and no checkpoint is saved, as before.
+- One log line per prompt, always: `[easyai] prompt: N tokens — K kept
+  (from where), R read in T s`, and when the memory had to be cut back,
+  how many tokens it held and up to which the new prompt agreed with it.
+- `timings.cache_n` in the closing event is now the number of tokens
+  kept for the first prompt of the request. It used to be the size of
+  the memory before the request, which said nothing about reuse.
+
+**Where.** `include/easyai/prompt_reuse.hpp`, `src/prompt_reuse.cpp`
+(model-free, tested in `tests/test_prompt_reuse.cpp`);
+`Engine::generate()`, `Impl::save_checkpoint()`,
+`Impl::restore_checkpoint()`, `Impl::checkpoint_marks()`,
+`Impl::render_messages()` in `src/engine.cpp`;
+`prepare_engine_for_request()`, `reset_engine_defaults()` in
+`services/server.cpp`; `src/preamble.cpp`; both keys in
+`src/settings.cpp`, `resources/easyai.ini.example`, the installer's
+template and `easyai-server.md`.
+
+**Decisions.**
+
+- *The date without the time, by default.* The other ways to keep the
+  prompt stable were to move the time to the end of the prompt (the
+  template decides where the system message goes, not the server) or to
+  round it to the minute (still a full read at most requests). The model
+  has a `datetime` tool, and the text now says to use it. Cost: a
+  question about the time of day takes one tool call. At midnight the
+  text changes and the next request reads everything once.
+- *The session block on every turn, not on none.* It holds the tool
+  catalogue and the "look it up first" rule; from the second turn on the
+  model was answering without it.
+- *Checkpoints in main memory, two of them.* 63 MiB each for Qwen4 35B
+  (measured), saved in 35–42 ms on the CPU build. llama.cpp's server
+  keeps a list of them per slot; two cover a new conversation and a
+  continued one, and cost 126 MiB.
+- *No reuse across models or contexts.* A model swap or a context rebuild
+  empties everything.
+
+**Proven (2027-01-01, a second copy of the server on port 18099, CPU
+only, 16 384 tokens of context, the real Qwen4 35B UD-Q4_K_M paged, the
+live server untouched beside it).**
+
+| Request | Prompt tokens | Kept | Read | Wait before the first token |
+|---|---|---|---|---|
+| First question, empty memory | 3 914 | 0 | 3 914 | 110.4 s |
+| Another question, new conversation | 3 923 | 3 886 (checkpoint after the fixed part) | 37 | 7.8 s |
+| That conversation goes on | 3 986 | 3 919 (checkpoint after the last message) | 67 | 5.5 s |
+| The very same request again | 3 986 | 3 982 | 4 | 0.4 s |
+| A new conversation | 3 913 | 3 886 | 27 | 4.1 s |
+| The first question again, word for word | 3 914 | 3 886 | 28 | 5.0 s |
+| A question that needs the `datetime` tool: first step | 3 910 | 3 886 | 24 | 5.9 s |
+| … its second step, after the tool answered | 4 015 | 3 906 | 109 | 11.4 s |
+
+- **Same answer.** One question at temperature 0, seed 7, asked from an
+  empty memory (3 922 tokens read) and again after another question (36
+  read, the rest from the checkpoint): 210 tokens both times, the
+  thinking and the 967 characters of the answer identical character for
+  character.
+- **The time still works.** Asked for the time with the date-only block,
+  the model called `datetime` and answered 16:39 CET at 16:39.
+- **Off switch.** With `no_prompt_reuse = on`, two questions in a row
+  each read 3 907 tokens (100.5 s and 100.0 s), no checkpoint saved.
+- `ctest` 12 of 12 (new: `prompt_reuse`, with the date block checks);
+  `tests/test_installer.sh` 126 checks.
+
+**Proven on the installed server (2027-01-01, after install 11; Vulkan,
+context 262 144, GPU expert cache on, `reasoning_effort = low` per
+request).** The installed program is byte for byte the build.
+
+| Request | Prompt tokens | Kept | Read | Wait before the first token |
+|---|---|---|---|---|
+| First question after the restart | 4 099 | 0 | 4 099 | 70.8 s |
+| Another question, new conversation | 4 108 | 4 071 (checkpoint after the fixed part) | 37 | 6.1 s |
+| That conversation goes on | 4 166 | 4 104 (checkpoint after the last message) | 62 | 3.6 s |
+| The very same request again | 4 166 | 4 162 | 4 | 0.4 s |
+| A new conversation | 4 098 | 4 071 | 27 | 3.3 s |
+| A question that needs the `datetime` tool: first step | 4 095 | 4 071 | 24 | 2.6 s |
+| … its second step | 4 176 | 4 113 (the memory as it was, nothing put back) | 63 | 5.9 s |
+
+A checkpoint is 63.1 MiB and takes 43–73 ms to save from GPU memory. No
+"emptied" or "could not be put back" line in the log, no GPU reset in
+the kernel log, GPU memory 16 177 of 16 384 MiB as before. The tool
+answered 18:02:55 at 18:03.
+
+The few tokens that are read cost 0.1–0.16 s each (37 in 6.0 s), the
+speed of generation, not the 58 per second of a full read: in paged mode
+a small batch has no experts to share. That is where the remaining 3–6 s
+go.
+
+**Limits, and what was not tried.**
+
+- One conversation at a time is reused: the memory holds the last
+  request. Two people taking turns each resume from the fixed part (a few
+  seconds), not from their own conversation.
+- A request with another system text or another tool list (a client that
+  sends its own tools, a per-request preset that changes the system
+  message) shares nothing: full read. So does the first request after
+  midnight, after a memory note is saved (the vocabulary block changes)
+  and after a model swap.
+- A hybrid model reads its own last reply again on the next turn (it is
+  not in a checkpoint). A very long reply makes that noticeable.
+- Not tried: any model other than Qwen4 35B — so the cut-back path of an
+  attention-only model ran only in the unit test —, speculative decoding
+  together with reuse, a conversation long enough to fill the context,
+  and the web page by eye.
+
+### 2027-01-01 — the RoPE keys of the installed file, measured with and without
+
+**What the file has.** `rope_scaling = yarn`, `rope_freq_scale = 4`,
+`yarn_orig_ctx = 131072` — written by the installer into every new
+settings file (`scripts/install_easyai_server.sh`, the three defaults
+near line 520), with the comment "stretches a 128K-trained model to the
+512K context".
+
+**What it does.** Two things do not fit:
+
+- Qwen4 35B says of itself: `rope scaling = linear`, `freq_scale_train =
+  1`, `n_ctx_orig_yarn = 1048576`. It is trained for 1 048 576 tokens and
+  needs no stretching at 262 144.
+- easyai hands `rope_freq_scale` to llama.cpp as it is
+  (`Engine::rope_freq_scale` → `params.rope_freq_scale`). llama.cpp
+  defines that number as "expands context by a factor of 1/N"
+  (`--rope-freq-scale`; `--rope-scale N` is the one that stores 1/N). So
+  4 means a quarter, not four times — llama.cpp's own log line says it:
+  "custom YaRN scaling detected … n_ctx_train adjusted to 32768"
+  (131 072 / 4). `easyai-server.md` documents the key with the meaning of
+  `--rope-scale` ("2 doubles the effective context window"). The code and
+  the text disagree; to stretch four times the value llama.cpp wants is
+  0.25.
+
+**Measured** (the live server, Qwen4 35B UD-Q4_K_M paged, context
+262 144, the build of `3076fa0`; every request at temperature 0, seed 7,
+`reasoning_effort = low`; "off" = the three keys commented out, the log
+then says `rope: scaling=default`):
+
+| Test | Rope as installed | Rope off |
+|---|---|---|
+| Seven short questions with one right answer | 6 right | 7 right |
+| … the one that differs: write "stenographic" backwards | `cihpgarognets` (wrong) | `cihpargonets` (right) |
+| 600 records (16 530 tokens), 7 lookups | 7 right | 7 right |
+| 4 000 records (90 307 tokens), 10 lookups: key and city | 10 right | 10 right |
+| … record numbers written as in the text (`0013`) | 8 of 10 (`13`, `481`) | 10 of 10 |
+| Speed, short questions (tokens out / time) | 7.4 tok/s | 6.9 tok/s (first run after the restart) |
+| Speed, 90 307-token prompt: reading | 770 s (first run after the restart) | 671 s |
+| Speed, 90 307-token prompt: answer | 8.65 tok/s | 9.30 tok/s |
+
+Five of the seven short answers are the same text in both; the thinking
+differs (321 against 167 tokens on one of them), so the setting is
+applied and does change what the model computes.
+
+**Reading.** No loss from turning it off in anything measured, and
+nothing gained by having it on. The three differences all point the same
+way (off is a little more exact) but each is a single item: not proof.
+The speed differences are inside what a cold start explains; speed does
+not depend on it.
+
+**State.** The installed file is back as it was (rope on): it is
+Gustavo's setting. The engine was not changed.
+
+**Not tried.** A prompt beyond 90 307 tokens (reading 200 000 takes
+about 25 minutes on this box), any model other than Qwen4 35B — a model
+trained for 128K at a context above that is the case the keys were
+written for —, and the value 0.25.
+
+**Open, for Gustavo.** (a) Turn the three keys off in the installed
+file. (b) Stop the installer from writing them into every new file: a
+model trained for less than the context asked for is the exception, and
+it belongs in that model's `[MODEL_*]` section. (c) Make the key mean
+what the manual says (store 1/N), or change the manual to say what the
+code does.
+
 ### Order of what is left (not decided)
 
-1. Prompt reuse (finding 3): 10 to 100 s before the first token on every
-   request, now the largest part of the wait.
-2. Profiles follow a hot-swap (finding 6).
-3. `context`, `reasoning_effort`, `spec_type = ngram-cache` and the RoPE
+1. Profiles follow a hot-swap (finding 6).
+2. `context`, `reasoning_effort`, `spec_type = ngram-cache` and the RoPE
    keys of the installed file: settings, to be decided by Gustavo.
    `context = 524288` is the one with a measured cost.
 
@@ -1019,9 +1256,9 @@ throwaway unit).
   failing log could not be read. Whether the aarch64 and armhf jobs pass
   is known only after the push.
 - `rope_scaling = yarn`, `rope_freq_scale = 4` in the installed file:
-  Qwen4 is trained for 1 048 576 tokens, so no stretching is needed at
-  262 144; the log says "custom YaRN scaling detected … n_ctx_train
-  adjusted to 32768". Effect on answers not measured. Gustavo's setting.
+  measured on 2027-01-01 (entry above) — no loss without it, nothing
+  gained with it, and the value means a quarter, not four times. Three
+  decisions open there, Gustavo's.
 - Qwen4 35B Coder with the cache, warm, on the new llama.cpp: 14.5–16.6
   tok/s in five runs against 17.1–18.5 in two runs on the old pin. Not
   settled whether that is the pin or the spread between runs.

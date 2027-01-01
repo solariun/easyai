@@ -157,6 +157,7 @@ set(EASYAI_SOURCES
     # core
     src/engine.cpp
     src/paging.cpp
+    src/prompt_reuse.cpp
     src/tool.cpp
     src/builtin_tools.cpp
     src/remote_model_tool.cpp
@@ -531,6 +532,9 @@ if (EASYAI_BUILD_TESTS)
     add_executable(easyai-test-paging tests/test_paging.cpp)
     target_link_libraries(easyai-test-paging PRIVATE easyai)
     add_test(NAME paging COMMAND easyai-test-paging)
+    add_executable(easyai-test-prompt-reuse tests/test_prompt_reuse.cpp)
+    target_link_libraries(easyai-test-prompt-reuse PRIVATE easyai)
+    add_test(NAME prompt_reuse COMMAND easyai-test-prompt-reuse)
     add_executable(easyai-test-stt tests/test_stt.cpp)
     target_link_libraries(easyai-test-stt PRIVATE easyai)
     add_test(NAME stt COMMAND easyai-test-stt)

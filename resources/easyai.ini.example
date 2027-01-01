@@ -145,10 +145,21 @@
 ; inline think blocks themselves.
 ;no_think         = false
 
-; Prepend a small "Today is YYYY-MM-DD HH:MM TZ" preamble to the
-; system prompt on every turn — so the model can answer "what
-; date is today" without a tool call.
+; Write today's date into the system prompt of every turn — so the
+; model can answer "what date is today" without a tool call.
 ;inject_datetime  = true
+
+; How exact that date is. The text opens every prompt, and when it
+; changes the model reads the whole prompt again (about a minute on
+; a small GPU for the system text and the tool list alone).
+;   day    — date, weekday, time zone. Same text all day: what the
+;            model has read is reused. The time of day comes from
+;            the datetime tool.
+;   minute — date and time to the minute.
+;   second — to the second: another prompt at every request (how it
+;            was before 2027).
+; Also --datetime-precision.
+;datetime_precision = day
 
 ; The model's training data cutoff, formatted as YYYY-MM. Sent
 ; to the model as a hint inside the date/time preamble.
@@ -294,6 +305,15 @@
 ; MADV_WILLNEED read per expert the router picks that is not in the
 ; page cache yet; +3-10% measured). Also --no-expert-prefetch.
 ;no_expert_prefetch = off
+
+; Prompt reuse. The model keeps what it has read; a new request is
+; compared with it token by token and only what differs is read.
+; With the same system text and tools that is the question alone,
+; not the 4 000 tokens before it. A model that cannot rewind its
+; memory (Qwen4, Nemotron, Mistral 5) gets a small checkpoint after
+; the fixed part and after the last message. on = the memory is
+; emptied at every request, as before 2027. Also --no-prompt-reuse.
+;no_prompt_reuse  = off
 
 ; Keep KV cache on CPU even with GPU layers — useful when VRAM
 ; is tiny.

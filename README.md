@@ -218,6 +218,49 @@ A running log of user-facing changes. Latest first — keep this list
 current as features land so anyone returning to the repo (or
 landing on it for the first time) sees what shipped recently.
 
+### 2027-01-01 — the model no longer reads the whole prompt again at every request
+
+**Before.** Every request made the model read its system text and tool
+list from zero — about 3 900 tokens, close to a minute on a small GPU —
+before the first word of the answer. Also for the second question in the
+same conversation.
+
+**Now.** The model keeps what it has read. A new request is compared
+with it token by token and only what differs is read: the question, or
+the last reply and the new message when a conversation goes on. Models
+that cannot rewind their memory (Qwen4, Nemotron, Mistral 5) get a small
+checkpoint after the fixed part and after the last message.
+
+Measured on the installed server (`ai`, Qwen4 35B paged, Vulkan):
+
+| Request | Read | Wait before the first token |
+|---|---|---|
+| First question after a start | 4 099 tokens | 70.8 s |
+| Another question, new conversation | 37 | 6.1 s |
+| The conversation goes on | 62 | 3.6 s |
+| The same request again | 4 | 0.4 s |
+
+The answer is the same as without reuse: at fixed sampling, the same 210
+tokens character for character.
+
+**What changed for you.**
+
+- The system prompt now carries the **date, not the time of day**
+  (`[SERVER] datetime_precision = day`). A time that changed every second
+  made every prompt new. The model calls the `datetime` tool when it
+  needs the time — asked "what time is it", it did, and was right.
+  `minute` or `second` bring the old text back, and with it the full read.
+- `[ENGINE] no_prompt_reuse = on` switches the whole thing off.
+- The log has one line per prompt that says how much was kept:
+  `[easyai] prompt: 3923 tokens — 3886 kept (the checkpoint after the
+  fixed part), 37 read in 7.7 s`.
+- One conversation at a time is reused. A request with other tools or
+  another system text reads everything again, and so does the first one
+  after midnight.
+
+Rules, decisions and every number: [`spec.md`](spec.md), "2027-01-01 —
+prompt reuse".
+
 ### 2027-01-01 — restarting from the dashboard is safe; what a large context costs
 
 **Restart.** Three restarts of `easyai-server` within a minute from the

@@ -144,6 +144,12 @@ void engine_keys(Schema & s, const std::string & sec, bool profile) {
               "separate graphics card or in an integrated GPU's own memory (measured 8 to 18 tokens per second on "
               "Qwen4 35B), and stays off on plain shared memory, where it measured slower. A number is that many MiB. "
               "A very large context leaves less for it: the conversation memory is taken from the same GPU memory.");
+    add("no_prompt_reuse", inix::Switch, "off").label("Read the whole prompt every time").group("Memory").advanced()
+        .help("By default the model keeps what it has read, and a new request reads only what differs from it: "
+              "with the same system text and tools, the wait before the first token drops from about a minute "
+              "to a few seconds.")
+        .effect("The model's memory is kept between requests and compared with the new prompt.",
+                "The model's memory is emptied at every request, as before 2027.");
     add("no_expert_prefetch", inix::Switch, "off").label("No read-ahead of experts").group("Memory").advanced()
         .help("Paged models only. The read-ahead asks the disk for an expert as soon as the router picks it.")
         .effect("Read-ahead on (measured 3 to 10 % faster).", "Read-ahead off.");
@@ -365,9 +371,16 @@ void server_keys(Schema & s) {
     add("system_inline", inix::Text, "").label("System prompt text").group("Prompt").length(0, 4096)
         .help("A one-line system prompt written here. The file above wins when both are set.");
     add("inject_datetime", inix::Switch, "on").label("Tell the model the date").group("Prompt")
-        .help("Adds today's date and time to the system prompt of every turn.")
-        .effect("The model does not know the date unless it uses a tool.", "The model knows the date and time. "
-                "The prompt then differs at each turn, which matters for reusing a prompt already read.");
+        .help("Adds today's date to the system prompt of every turn. How exact it is: the next setting.")
+        .effect("The model does not know the date unless it uses a tool.", "The model knows the date.");
+    add("datetime_precision", inix::Choice, "day").label("How exact the date is").group("Prompt")
+        .help("The date is written at the start of every prompt. When that text changes, the model reads the whole "
+              "prompt again: about a minute on a small GPU for the system text and the tool list alone.")
+        .option("day", "The date", "The date, the weekday and the time zone. The prompt stays the same all day, so "
+                                   "what the model has read is reused; it asks the datetime tool for the time of day.")
+        .option("minute", "Date and minute", "The prompt changes every minute: it is read again at most requests.")
+        .option("second", "Date and second", "The prompt changes at every request: it is read again each time "
+                                             "(how it was before 2027).");
     add("knowledge_cutoff", inix::Text, "2024-10").label("Model knowledge ends").group("Prompt")
         .regex("[0-9]{4}-(0[1-9]|1[0-2])", "a year and month such as 2024-10")
         .help("Told to the model with the date, so it knows what it cannot know without searching.");

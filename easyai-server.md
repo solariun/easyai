@@ -168,7 +168,8 @@ The HTTP layer, paths, tool gating, MCP auth.
 | `api_key` | string | `--api-key` | (none — `/v1/*` open) | Bearer token for `/v1/*`. Don't put real keys in INI directly — use `/etc/easyai/api_key` (file-based, the installer wires `${EASYAI_API_KEY}`). |
 | `mcp_auth` | enum | (no CLI; `--no-mcp-auth` overrides) | `auto` | `auto` (auth iff `[MCP_USER]` non-empty), `on` (force require), `off` (force open). |
 | `no_think` | bool | `--no-think` | `off` | Strip `<think>` tags from responses. |
-| `inject_datetime` | bool | `--inject-datetime` | `on` | Authoritative date/time + knowledge-cutoff injection in the system prompt. |
+| `inject_datetime` | bool | `--inject-datetime` | `on` | Authoritative date + knowledge-cutoff injection in the system prompt. |
+| `datetime_precision` | string | `--datetime-precision` | `day` | How exact that date is: `day` (date, weekday, time zone — the same text all day, so the prompt the model has read is reused; the time of day comes from the `datetime` tool), `minute`, or `second` (another prompt at every request: the whole prompt is read again each time, as before 2027). |
 | `knowledge_cutoff` | string | `--knowledge-cutoff` | `2024-10` | YYYY-MM hint for the model. |
 | `reasoning` | bool | `--reasoning on/off` | `on` | Honour the model's reasoning channel. |
 
@@ -192,6 +193,7 @@ Model loading and inference tunables.
 | `memory_mode` | enum | `--memory-mode` | `auto` | Where the weights live. `gpu` = everything in GPU memory (the historical path; `mlock`/`no_mmap`/`ngl` honoured). `paged` = a MoE model's routed experts stay in the mmap'd GGUF and are read from disk on demand, everything else (attention, shared experts, embeddings, KV) on the GPU; a dense model splits whole layers GPU/disk. `auto` = `paged` only when the tensors exceed RAM − max(4 GiB, RAM/16) (iGPU / CPU-only) or VRAM − max(512 MiB, VRAM/32) (discrete GPU). **An integrated GPU with memory of its own** (a BIOS setting; e.g. 16 GiB on a 680M; known on Linux with amdgpu): `auto` adds that memory and counts only half of what RAM can spare, so a model that fits there loads whole by itself — measured 11 → 27 tok/s (2026-12-31). See [Models larger than memory](#models-larger-than-memory-memory_mode). |
 | `expert_cache` | string | `--expert-cache` | `auto` | GPU hot-expert cache for a paged MoE model (llama.cpp's MoE cache): `auto` (discrete GPU: the VRAM left after the dense weights, KV and compute buffers; iGPU / unified memory: off — the CPU computes the experts from the page cache, measured faster; **integrated GPU with memory of its own: what is free of that memory, and off when that would hold less than a quarter of the experts** (a third until 2027-01-01; 26 % measured a little better than none on Qwen4 35B at `context = 262144`) — Qwen4 35B on 16 GiB went from 7.6–9.0 to 12 (cold) and 17–18 tok/s (warm) with 56 % of its experts cached, and *below* no cache with 14 %, 2026-12-31), `off`, or a size in MiB. A large `context` takes the same GPU memory: 524288 tokens leave too little for a cache on 16 GiB. |
 | `no_expert_prefetch` | bool | `--no-expert-prefetch` | `off` | Paged mode: no read-ahead of routed experts (removes the per-layer routing hook). |
+| `no_prompt_reuse` | bool | `--no-prompt-reuse` | `off` | Empty the model's memory at every request. Default (off): the memory is kept and compared token by token with the new prompt, and only what differs is read; a model that cannot rewind its memory (hybrid, recurrent, sliding window) gets a checkpoint after the fixed part of the prompt and after the last message. The log says for every prompt how much was kept. |
 | `no_kv_offload` | bool | `-nkvo`, `--no-kv-offload` | `off` | Keep KV cache on CPU even with GPU layers. |
 | `kv_unified` | bool | `--kv-unified` | `off` | Single unified KV buffer across sequences. |
 | `rope_scaling` | string | `--rope-scaling` | `yarn` | RoPE positional-encoding scaling for context extension beyond the model's training length. `none` (no scaling), `linear` (linear RoPE scaling), `yarn` (YaRN scaling). |
@@ -1201,6 +1203,49 @@ fit: a smaller quant, a larger `expert_cache`, or more RAM.
 On ai-pro the NVMe reads freshly written data at ~1.4 GB/s but data
 written weeks earlier at 0.25–0.45 GB/s; copy a large GGUF to a new
 file (then rename it over the old one) before paging it.
+
+### Prompt reuse — the wait before the first token
+
+The model keeps what it has read. A new request is compared with it
+token by token and only what differs is read. With the same system text
+and tools that is the question (a new conversation) or the last reply
+and the new message (a conversation that goes on), not the ~3 900 tokens
+before them.
+
+What happens, by model:
+
+- **Can be cut back** (attention only): the memory is cut where the new
+  prompt starts to differ.
+- **Cannot be cut back** (hybrid such as Qwen4, Nemotron, Mistral 5;
+  recurrent; sliding window): a checkpoint is saved after the fixed part
+  of the prompt and after the last message, and put back when a later
+  prompt shares that much. Two checkpoints, about 63 MiB each for
+  Qwen4 35B, in main memory.
+
+The log says it for every prompt:
+
+```
+[easyai] prompt: 3923 tokens — 3886 kept (the checkpoint after the fixed part), 37 read in 7.7 s
+[easyai] prompt: 3986 tokens — 3919 kept (the checkpoint after the last message), 67 read in 5.5 s
+[easyai] prompt: 3914 tokens — 0 kept, 3914 read in 110.4 s
+```
+
+`0 kept` on a request that is not the first has one of these causes:
+
+| Cause | What to do |
+|---|---|
+| `datetime_precision = minute` or `second`: the system text changes | Set it to `day` (the default). |
+| The client sends its own tools or system text, different from the last request's | Nothing: another prompt is another prompt. |
+| A memory note was saved (the vocabulary block of the system text changed) | Nothing; the next request reuses again. |
+| First request after midnight, a restart or a model swap | Nothing. |
+| `no_prompt_reuse = on` | Remove it. |
+
+One conversation at a time is reused: the memory holds the last request.
+Two people taking turns each resume from the fixed part.
+
+`[ENGINE] no_prompt_reuse = on` (`--no-prompt-reuse`) empties the memory
+at every request, as before 2027. `timings.cache_n` in the closing event
+of a stream is the number of tokens kept.
 
 ### CPU threads
 

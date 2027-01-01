@@ -2,6 +2,7 @@
 #include "easyai/tool.hpp"        // easyai::args::get_string for tool_call recovery
 #include "easyai/preamble.hpp"    // compose_system_prompt for Engine::composed_system
 #include "easyai/log.hpp"          // raw transaction log + problem markers
+#include "easyai/prompt_reuse.hpp" // what a new prompt keeps of the model's memory
 
 #include "common.h"
 #include "fit.h"              // common_get_device_memory_data (paged-mode cache sizing)
@@ -971,14 +972,134 @@ struct Engine::Impl {
         if (ctx())   llama_memory_clear(llama_get_memory(ctx()), true);
         if (ctx_dft) llama_memory_clear(llama_get_memory(ctx_dft), true);
         spec_prompt.clear();
+        // a checkpoint is only the part of the state that cannot be cut
+        // back; the rest it needs was in the memory just emptied
+        ckpt_turn.clear();
+        ckpt_base.clear();
     }
-    // Tokens decoded into seq 0 of the target KV so far — what the
-    // speculative impls read via draft_params.prompt (ngram-* consume
+    // The same for a path that is already reporting a failure: a GPU that
+    // is gone throws here too, and that must not hide the first error.
+    void clear_memory_quietly() noexcept {
+        try { clear_memory(); } catch (...) { spec_prompt.clear(); ckpt_turn.clear(); ckpt_base.clear(); }
+    }
+    // Tokens decoded into seq 0 of the target KV so far, in order. Two
+    // readers: the speculative impls (draft_params.prompt — ngram-* consume
     // it; draft-simple/MTP only log its size, but upstream derefs the
-    // pointer unconditionally so it must never be null while drafting).
-    // Kept in lockstep with n_past: generate() assigns the full prompt,
-    // the spec loop appends each accepted token.
+    // pointer unconditionally so it must never be null while drafting),
+    // and prompt reuse, which compares it with the next prompt. Kept in
+    // lockstep with the memory on every path: generate() assigns the full
+    // prompt, both generation loops append each token they decode.
+    // generate() trusts it only when its size is the memory's.
     llama_tokens                spec_prompt;
+
+    // ---- prompt reuse (easyai/prompt_reuse.hpp, spec.md "Prompt reuse") ----
+    // The memory is kept from one request to the next and compared with the
+    // new prompt. An attention-only model can be cut back to any point. A
+    // hybrid or recurrent one (Qwen4, Nemotron, Mistral 5) and a
+    // sliding-window one cannot: for those, the part of the state that
+    // cannot be cut back is saved at two points while the prompt is read —
+    // after the fixed part (system text + tool list) and after the last
+    // message — and put back when a later prompt shares that much.
+    struct MemCheckpoint {
+        llama_tokens          tokens;          // what the memory held when it was saved
+        std::vector<uint8_t>  data;            // llama_state_seq_get_data_ext(PARTIAL_ONLY)
+        llama_pos             pos_min = -1;
+        llama_pos             pos_max = -1;
+        bool empty() const { return tokens.empty(); }
+        void clear() { tokens.clear(); data.clear(); data.shrink_to_fit(); pos_min = pos_max = -1; }
+    };
+    MemCheckpoint               ckpt_turn;     // after the last message
+    MemCheckpoint               ckpt_base;     // after the fixed part
+    bool                        prompt_reuse = true;   // Engine::prompt_reuse()
+
+    bool memory_is_recurrent() const {
+        const llama_model * m = init ? init->model() : nullptr;
+        return m && (llama_model_is_recurrent(m) || llama_model_is_hybrid(m));
+    }
+    // sliding window of the attention layers, as prompt_reuse::can_cut_back
+    // wants it: 0 for a recurrent state (one position only) and for a full
+    // size window cache
+    int reuse_n_swa() const {
+        const llama_model * m = init ? init->model() : nullptr;
+        if (!m || memory_is_recurrent() || params.swa_full) return 0;
+        return std::max(0, (int) llama_model_n_swa(m));
+    }
+    bool memory_needs_checkpoint() const {
+        return memory_is_recurrent() || reuse_n_swa() > 0;
+    }
+
+    // Saves the state at the point the memory is at now (`n` tokens of
+    // `all`). False when the model has nothing to save or the read failed.
+    bool save_checkpoint(MemCheckpoint & ck, const llama_tokens & all, int n) {
+        ck.clear();
+        if (!ctx() || n <= 0 || n > (int) all.size()) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+            const size_t size = llama_state_seq_get_size_ext(ctx(), 0, flags);
+            if (size == 0) return false;
+            ck.data.resize(size);
+            if (llama_state_seq_get_data_ext(ctx(), ck.data.data(), size, 0, flags) != size) {
+                ck.clear();
+                return false;
+            }
+        } catch (...) {
+            ck.clear();
+            return false;
+        }
+        llama_memory_t mem = llama_get_memory(ctx());
+        ck.pos_min = llama_memory_seq_pos_min(mem, 0);
+        ck.pos_max = llama_memory_seq_pos_max(mem, 0);
+        ck.tokens.assign(all.begin(), all.begin() + n);
+        if (verbose) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[easyai] prompt reuse: checkpoint at %d tokens, %.1f MiB, %.0f ms\n",
+                         n, (double) ck.data.size() / (1024.0 * 1024.0), ms);
+        }
+        return true;
+    }
+
+    // Puts back the largest checkpoint that a cut back to `keep` tokens can
+    // use. Returns the number of tokens the memory holds afterwards, -1 when
+    // there is none (the memory is untouched), -2 when the restore failed
+    // (the memory is in an unknown state: the caller empties it).
+    int restore_checkpoint(int keep, const char ** which) {
+        MemCheckpoint * cks[2] = { &ckpt_turn, &ckpt_base };
+        const int i = easyai::prompt_reuse::pick_checkpoint(
+            { (int) ckpt_turn.tokens.size(), (int) ckpt_base.tokens.size() }, keep);
+        if (i < 0) return -1;
+        MemCheckpoint & ck = *cks[i];
+        const int n = (int) ck.tokens.size();
+        // it was taken from this memory: the tokens must still be the ones there
+        if (n > (int) spec_prompt.size() ||
+            !std::equal(ck.tokens.begin(), ck.tokens.end(), spec_prompt.begin())) {
+            ck.clear();
+            return -1;
+        }
+        const int resume = easyai::prompt_reuse::checkpoint_resume(n, ck.pos_min, ck.pos_max);
+        if (resume <= 0) return -1;
+        try {
+            const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+            if (llama_state_seq_set_data_ext(ctx(), ck.data.data(), ck.data.size(), 0, flags)
+                    != ck.data.size()) {
+                return -2;
+            }
+            if (!llama_memory_seq_rm(llama_get_memory(ctx()), 0, resume, -1)) return -2;
+        } catch (...) {
+            return -2;
+        }
+        if (which) *which = (i == 0) ? "the checkpoint after the last message"
+                                     : "the checkpoint after the fixed part";
+        return resume;
+    }
+
+    // A checkpoint past the point the memory was cut back to describes
+    // tokens that are gone.
+    void drop_checkpoints_after(int n) {
+        if ((int) ckpt_turn.tokens.size() > n) ckpt_turn.clear();
+        if ((int) ckpt_base.tokens.size() > n) ckpt_base.clear();
+    }
 
     // Model load mode — upstream folded use_mmap/use_mlock into the
     // single llama_load_mode enum. We keep the two booleans the public
@@ -1177,8 +1298,46 @@ struct Engine::Impl {
     // assistant/tool messages). add_generation_prompt asks for the assistant
     // turn header.
     common_chat_params render(bool add_generation_prompt) const {
+        return render_messages(history, add_generation_prompt);
+    }
+
+    // Where the two checkpoints go in the prompt `all` (token counts; 0 =
+    // none). After the last message: the prompt without the part that opens
+    // the model's turn. After the fixed part: the same leading system
+    // messages — and the tool list the template writes with them — followed
+    // by a different first message; what the two renderings share.
+    void checkpoint_marks(const llama_tokens & all, int & base, int & turn) const {
+        base = turn = 0;
+        const llama_vocab * vocab = llama_model_get_vocab(init->model());
+        try {
+            const llama_tokens t = common_tokenize(vocab, render(false).prompt.str(),
+                                                   /*add_special=*/true, /*parse_special=*/true);
+            turn = (int) easyai::prompt_reuse::common_prefix(t, all);
+        } catch (...) { turn = 0; }
+        try {
+            std::vector<common_chat_msg> probe;
+            for (const auto & m : history) {
+                if (m.role != "system") break;
+                probe.push_back(m);
+            }
+            common_chat_msg u{};
+            u.role    = "user";
+            u.content = "\x1f";   // no real message starts with a unit separator
+            probe.push_back(std::move(u));
+            const llama_tokens t = common_tokenize(vocab, render_messages(probe, false).prompt.str(),
+                                                   /*add_special=*/true, /*parse_special=*/true);
+            base = (int) easyai::prompt_reuse::common_prefix(t, all);
+        } catch (...) { base = 0; }
+        if (turn > 0 && base > turn) base = turn;
+        // not worth a stop in the feed and a copy of the state
+        if (base < 64) base = 0;
+        if (turn < 64) turn = 0;
+    }
+
+    common_chat_params render_messages(const std::vector<common_chat_msg> & messages,
+                                       bool add_generation_prompt) const {
         common_chat_templates_inputs in;
-        in.messages              = history;
+        in.messages              = messages;
         in.add_generation_prompt = add_generation_prompt;
         in.use_jinja             = true;
         in.tools                 = chat_tools();
@@ -1546,6 +1705,7 @@ struct Engine::Impl {
                 break;
             }
             ++n_past_inout;
+            spec_prompt.push_back(id);   // the memory's record — see spec_prompt
         }
         return raw;
     }
@@ -1935,6 +2095,7 @@ Engine & Engine::memory_mode(const std::string & mode) {
 }
 Engine & Engine::expert_cache_mb(long long mb) { p_->expert_cache_mb = mb < 0 ? -1 : mb; return *this; }
 Engine & Engine::expert_prefetch(bool on)     { p_->expert_prefetch = on; return *this; }
+Engine & Engine::prompt_reuse(bool on)        { p_->prompt_reuse = on; return *this; }
 
 Engine::MemoryInfo Engine::memory_info() const {
     std::lock_guard<std::mutex> lk(p_->mem_mu);
@@ -2643,14 +2804,68 @@ std::string Engine::generate() {
     auto chat_p = p_->render(/*add_generation_prompt=*/true);
     p_->keep_template_tokens(chat_p);
 
-    // Compute how many KV tokens are already cached so we only feed the new
-    // tail. Sequence 0 is what we use; pos_max+1 is the next empty position.
-    int n_past = llama_memory_seq_pos_max(llama_get_memory(p_->ctx()), 0) + 1;
+    // ---- what the memory already holds, and how much of it this prompt keeps
+    //      (easyai/prompt_reuse.hpp, spec.md "Prompt reuse") -----------------
+    llama_memory_t mem = llama_get_memory(p_->ctx());
+    int n_past = llama_memory_seq_pos_max(mem, 0) + 1;
     if (n_past < 0) n_past = 0;
 
+    // The record of the memory's tokens must describe it exactly. When it
+    // does not (a generation that failed half way), nothing in the memory
+    // can be matched against the new prompt: start from an empty one.
+    if ((int) p_->spec_prompt.size() != n_past) {
+        if (n_past > 0 || !p_->spec_prompt.empty()) {
+            easyai::log::write("[easyai] prompt reuse: the memory holds %d tokens, its record %zu "
+                               "— emptied, the prompt is read from the start\n",
+                               n_past, p_->spec_prompt.size());
+        }
+        p_->clear_memory();
+        n_past = 0;
+    }
+
+    // The whole prompt as it would be fed to an empty memory. (Until
+    // 2027-01-01 the part to feed was cut off by position, which is only
+    // right while the new prompt starts with exactly what the memory holds.)
+    const llama_vocab * vocab = llama_model_get_vocab(p_->init->model());
+    const std::vector<llama_token> all =
+        common_tokenize(vocab, chat_p.prompt.str(), /*add_special=*/true,
+                        /*parse_special=*/true);
+
+    const int   n_before = n_past;
+    int         n_matched = -1;   // set when the memory had to be cut back
+    const char * kept_by = n_past > 0 ? "the memory" : "";
+    const int   keep     = (int) easyai::prompt_reuse::keep_count(p_->spec_prompt, all);
+    if (keep < n_past) {
+        // the memory holds something this prompt does not continue
+        int resume = -1;
+        n_matched  = keep;
+        if (keep > 0) {
+            if (easyai::prompt_reuse::can_cut_back(keep, llama_memory_seq_pos_min(mem, 0),
+                                                   p_->reuse_n_swa())
+                    && llama_memory_seq_rm(mem, /*seq=*/0, keep, /*p1=*/-1)) {
+                resume = keep;
+            } else {
+                resume = p_->restore_checkpoint(keep, &kept_by);
+                if (resume == -2) {
+                    easyai::log::error("[easyai] prompt reuse: a checkpoint could not be put back "
+                                       "— memory emptied, the prompt is read from the start\n");
+                }
+            }
+        }
+        if (resume <= 0) {
+            p_->clear_memory();
+            resume  = 0;
+            kept_by = "";
+        } else {
+            p_->drop_checkpoints_after(resume);
+            p_->spec_prompt.resize((size_t) resume);
+        }
+        n_past = resume;
+    }
+
     // Speculation: put the draft side at the same position as the target
-    // before anything is fed. It can be ahead (the target was cleared for a
-    // new request or a retry; the last step's rejected draft tokens were
+    // before anything is fed. It can be ahead (the target was cut back for
+    // a new request or a retry; the last step's rejected draft tokens were
     // never trimmed because the generation ended there) — trim it. It can
     // be behind (it was created or cleared while the target kept its
     // memory) — then both start from zero, the only state they can share.
@@ -2665,47 +2880,48 @@ std::string Engine::generate() {
                 easyai::log::write("[easyai] speculative: draft memory out of step (draft %d, model %d) "
                                    "— both cleared, the prompt is read again\n", n_dft, n_past);
                 p_->clear_memory();
-                n_past = 0;
+                n_past  = 0;
+                kept_by = "";
             }
         }
         p_->spec_drafted  = 0;
         p_->spec_accepted = 0;
     }
 
-    // For simplicity we re-render from scratch and feed whatever isn't yet
-    // in cache. Tokenize the *full* rendered prompt and skip the prefix that
-    // matches the existing KV. (Simple safe approach: tokenize all, decode
-    // only the suffix beyond n_past.)
-    const llama_vocab * vocab = llama_model_get_vocab(p_->init->model());
-    std::vector<llama_token> all =
-        common_tokenize(vocab, chat_p.prompt.str(), /*add_special=*/n_past == 0,
-                        /*parse_special=*/true);
-
-    if ((int) all.size() < n_past) {
-        // History was rolled back (reset/edit); restart from scratch.
-        p_->clear_memory();
-        n_past = 0;
+    // Where to save a checkpoint while the prompt is read: only for a model
+    // whose memory cannot be cut back, and only at a point this feed passes.
+    int mark_base = 0, mark_turn = 0;
+    if (p_->prompt_reuse && p_->memory_needs_checkpoint()) {
+        p_->checkpoint_marks(all, mark_base, mark_turn);
     }
-    std::vector<llama_token> tail(all.begin() + n_past, all.end());
+    const std::vector<int> stops =
+        easyai::prompt_reuse::feed_stops(n_past, (int) all.size(), { mark_base, mark_turn });
+
     const int n_cached_at_start = n_past;
-    const int n_to_eval         = (int) tail.size();
-    if (!tail.empty()) {
+    const int n_to_eval         = (int) all.size() - n_past;
+    if (n_to_eval > 0) {
         const int n_ctx = llama_n_ctx(p_->ctx());
-        if (n_past + (int) tail.size() > n_ctx) {
+        if ((int) all.size() > n_ctx) {
             p_->last_error = "prompt overflows context window (cached "
-                + std::to_string(n_past) + " + new " + std::to_string(tail.size())
+                + std::to_string(n_past) + " + new " + std::to_string(n_to_eval)
                 + " tokens > n_ctx " + std::to_string(n_ctx) + ")";
             return {};
         }
         const int n_batch = p_->params.n_batch > 0 ? p_->params.n_batch : 512;
         const auto t_eval0 = std::chrono::steady_clock::now();
-        int processed = 0;
-        for (size_t i = 0; i < tail.size(); i += n_batch) {
-            int n = std::min<int>(n_batch, tail.size() - i);
-            common_batch b = common_batch_get_one(p_->ctx(), tail.data() + i, n);
+        int    processed = 0;
+        size_t next_stop = 0;
+        while (n_past < (int) all.size()) {
+            const int limit = next_stop < stops.size() ? stops[next_stop] : (int) all.size();
+            const int n     = std::min<int>(n_batch, limit - n_past);
+            // common_batch_get_one takes a non-const pointer and does not write
+            common_batch b = common_batch_get_one(
+                p_->ctx(), const_cast<llama_token *>(all.data()) + n_past, n);
             const int32_t rc = llama_process(p_->ctx(), LLAMA_PROCESS_TYPE_DECODE, b.get());
             if (rc != 0) {
                 p_->last_error = describe_decode_failure("while feeding the prompt", rc);
+                // part of a batch may be in the memory: nothing of it can be kept
+                p_->clear_memory_quietly();
                 return {};
             }
             // Speculative decoding: the draft side (MTP's ctx_dft, the
@@ -2715,10 +2931,15 @@ std::string Engine::generate() {
             if (p_->spec_active &&
                 !common_speculative_process(p_->spec.get(), b)) {
                 p_->last_error = "common_speculative_process failed feeding prompt";
+                p_->clear_memory_quietly();
                 return {};
             }
             n_past    += n;
             processed += n;
+            if (next_stop < stops.size() && n_past == stops[next_stop]) {
+                ++next_stop;
+                p_->save_checkpoint(n_past == mark_base ? p_->ckpt_base : p_->ckpt_turn, all, n_past);
+            }
             // Per-batch progress tick — mirrors llama-server's
             // `prompt_progress` SSE field. Streaming consumers (server
             // SSE → cli shimmer "thinking N%") read this to render a
@@ -2738,8 +2959,25 @@ std::string Engine::generate() {
             }
         }
         const auto t_eval1 = std::chrono::steady_clock::now();
+        const double prompt_ms =
+            std::chrono::duration<double, std::milli>(t_eval1 - t_eval0).count();
         p_->perf_prompt_n  += n_to_eval;
-        p_->perf_prompt_ms += std::chrono::duration<double, std::milli>(t_eval1 - t_eval0).count();
+        p_->perf_prompt_ms += prompt_ms;
+        // One line per prompt, always: the only place that shows whether
+        // the memory was reused, and why not when it was not.
+        // "same to token K of N": how far the new prompt and the memory
+        // agreed — what a model that can be cut back anywhere would keep.
+        char same[96] = "";
+        if (n_matched >= 0) {
+            std::snprintf(same, sizeof(same), "; the memory held %d, the same as this prompt up to token %d",
+                          n_before, n_matched);
+        }
+        easyai::log::write("[easyai] prompt: %zu tokens — %d kept%s%s%s, %d read in %.1f s%s\n",
+                           all.size(), n_cached_at_start,
+                           n_cached_at_start > 0 ? " (" : "",
+                           n_cached_at_start > 0 ? kept_by : "",
+                           n_cached_at_start > 0 ? ")" : "",
+                           n_to_eval, prompt_ms / 1000.0, same);
         // Mirror llama-server's "prompt eval time" line. Fired once
         // per generate() call right after the prompt-eval loop and
         // BEFORE the first token is sampled — streaming consumers
@@ -2748,8 +2986,6 @@ std::string Engine::generate() {
         // user sees the model finished ingesting before the first
         // visible delta appears.
         if (p_->on_prompt_eval) {
-            const double prompt_ms =
-                std::chrono::duration<double, std::milli>(t_eval1 - t_eval0).count();
             p_->on_prompt_eval(PromptEvalReport{
                 /*n_tokens=*/ n_to_eval,
                 /*n_cached=*/ n_cached_at_start,
@@ -2758,11 +2994,11 @@ std::string Engine::generate() {
         }
     }
 
+    // Everything in the target KV for seq 0 is now exactly `all` (what was
+    // kept + what was just fed): the record prompt reuse compares the next
+    // prompt with, and the per-generation prompt of the spec pipeline.
+    p_->spec_prompt.assign(all.begin(), all.end());
     if (p_->spec_active) {
-        // Everything in the target KV for seq 0 is exactly `all`
-        // (cached prefix + the tail we just fed). Hand it to the spec
-        // pipeline as the per-generation prompt.
-        p_->spec_prompt.assign(all.begin(), all.end());
         common_speculative_begin(p_->spec.get(), /*seq_id=*/0, p_->spec_prompt);
     }
 
@@ -2901,7 +3137,8 @@ std::string Engine::chat_continue() {
                     thought_retries, kMaxThoughtRetries,
                     "model produced reasoning but no visible reply (thought-only)");
             }
-            p_->clear_memory();
+            // no clear_memory(): generate() keeps the prompt that is in the
+            // memory and drops only the failed reply (prompt reuse)
             if (p_->on_hop_reset) p_->on_hop_reset();
             continue;
         }
@@ -3064,7 +3301,7 @@ std::string Engine::chat_continue() {
                     "the final answer.",
                     {}, {}, "", "", ""
                 });
-                p_->clear_memory();
+                // no clear_memory(): see the thought-only retry above
                 if (p_->on_hop_reset) p_->on_hop_reset();
                 final_text.clear();
                 continue;
@@ -3295,8 +3532,20 @@ void Engine::clear_history() {
     if (p_->sampler) common_sampler_reset(p_->sampler);
 }
 
+// The conversation a request brings replaces the one before it. The model's
+// memory is NOT emptied here any more (2027-01-01): the next generate()
+// compares it with the new prompt and keeps what the two share — see
+// easyai/prompt_reuse.hpp. Engine::prompt_reuse(false) brings the old
+// behaviour back: empty memory at every request.
+static void begin_replace_history(Engine & e, bool reuse, std::vector<common_chat_msg> & history,
+                                  common_sampler * sampler) {
+    if (!reuse) { e.clear_history(); return; }
+    history.clear();
+    if (sampler) common_sampler_reset(sampler);
+}
+
 void Engine::replace_history(const std::vector<std::pair<std::string, std::string>> & messages) {
-    clear_history();
+    begin_replace_history(*this, p_->prompt_reuse, p_->history, p_->sampler);
     bool has_system = false;
     for (const auto & m : messages) if (m.first == "system") { has_system = true; break; }
     if (!has_system && !p_->system_prompt.empty()) {
@@ -3316,7 +3565,7 @@ void Engine::replace_history(const std::vector<std::pair<std::string, std::strin
 // template via common_chat_templates_inputs::messages, and matches
 // the parse done by common_chat_msgs_parse_oaicompat.
 void Engine::replace_history(const std::vector<HistoryMessage> & messages) {
-    clear_history();
+    begin_replace_history(*this, p_->prompt_reuse, p_->history, p_->sampler);
     bool has_system = false;
     for (const auto & m : messages) if (m.role == "system") { has_system = true; break; }
     if (!has_system && !p_->system_prompt.empty()) {

@@ -1518,6 +1518,7 @@ struct ServerCtx {
     std::vector<easyai::Tool>  default_tools;   // copied into engine per request
     std::string                default_system;
     bool                       inject_datetime    = true;        // server-side authoritative date/time injection
+    std::string                datetime_precision = "day";       // day|minute|second — only "day" keeps the prompt reusable
     std::string                knowledge_cutoff   = "2024-10";   // model training-data cutoff hint
     std::string                memory_root;     // --memory dir; empty if no memory tool; used to render the per-request vocabulary
     bool                       verbose            = false;       // mirror of args.verbose for HTTP-layer logs
@@ -1598,7 +1599,12 @@ struct ServerCtx {
     // a request so we start from a known state.
     // ---------------------------------------------------------------------
     void reset_engine_defaults() {
-        engine.clear_history();
+        // An empty conversation, but NOT an empty model memory: the request
+        // that follows brings its own conversation, and the engine keeps
+        // what that one shares with what the model has already read
+        // (easyai/prompt_reuse.hpp). With no_prompt_reuse the engine empties
+        // the memory here, as it always did before 2027.
+        engine.replace_history(std::vector<easyai::Engine::HistoryMessage>{});
         engine.system(default_system);
         engine.set_sampling(def_temperature, def_top_p, def_top_k, def_min_p);
 
@@ -1941,7 +1947,15 @@ static bool parse_chat_request(const httplib::Request & req,
 // knowledge cutoff so it knows when to defer to tools instead of
 // hallucinating post-cutoff facts.
 //
-// We rebuild this per request so the timestamp is always fresh.
+// We rebuild this per request so the date is always fresh. Since 2027-01-01
+// the block carries the date only by default ([SERVER] datetime_precision =
+// day): a time of day here made every request's prompt differ from the one
+// the model had just read, so nothing of it could be kept
+// (easyai/prompt_reuse.hpp).
+static std::string preamble_with_precision(easyai::preamble::Options opt, const std::string & precision) {
+    opt.datetime_precision = precision;
+    return easyai::preamble::build(opt);
+}
 static std::string build_authoritative_preamble(const ServerCtx & ctx,
                                                 bool inject_datetime,
                                                 const std::string & memory_root) {
@@ -1950,7 +1964,7 @@ static std::string build_authoritative_preamble(const ServerCtx & ctx,
     // wrapper just maps from ServerCtx into the library's Options
     // struct. The caller decides whether to inject the date/time block
     // and the memory vocabulary (each tied to tool availability).
-    return easyai::preamble::build({
+    return preamble_with_precision({
         /* inject_datetime  = */ inject_datetime,
         /* knowledge_cutoff = */ ctx.knowledge_cutoff,
         /* memory_root      = */ memory_root,
@@ -1962,7 +1976,7 @@ static std::string build_authoritative_preamble(const ServerCtx & ctx,
         /* cite_sources     = */ inject_datetime || !memory_root.empty(),
         /* has_memory       = */ false,            // derived from memory_root
         /* visual_ui        = */ true,             // web UI renders svg/mermaid
-    });
+    }, ctx.datetime_precision);
 }
 
 static void prepare_engine_for_request(ServerCtx & ctx, const ChatRequest & req) {
@@ -2074,19 +2088,15 @@ static void prepare_engine_for_request(ServerCtx & ctx, const ChatRequest & req)
     const std::string mem_root  = tools_view.memory_on ? ctx.memory_root
                                                        : std::string();
 
-    // First-user-turn detection: no assistant message anywhere in the
-    // client-supplied history. On that turn (and only that turn) we
-    // also append the AVAILABLE TOOLS + VERIFY-BEFORE-YOU-CALL block
-    // built from the live tool registry, so the model sees the exact
-    // catalogue + lookup-first rule in its context from token 1.
-    // Re-emitting it on every turn would just burn tokens — the
-    // catalogue does not change mid-session, and once the model has
-    // seen it once it remains in the rolling history.
-    const bool first_user_turn = std::none_of(
-        hist_minus_last.begin(), hist_minus_last.end(),
-        [](const easyai::Engine::HistoryMessage & m) {
-            return m.role == "assistant";
-        });
+    // The AVAILABLE TOOLS + VERIFY-BEFORE-YOU-CALL block, built from the
+    // live tool registry, goes into the system message of EVERY turn
+    // (2027-01-01). It used to go into the first turn only, on the idea
+    // that it "remains in the rolling history" — it does not: the system
+    // message is built again for each request, so from the second turn on
+    // the model no longer had it. It also made the second turn's prompt
+    // differ from the first near its start, so nothing the model had read
+    // could be kept (easyai/prompt_reuse.hpp). The same text every turn is
+    // read once and reused.
 
     std::string addendum;
     // ALWAYS build the authoritative preamble — it now carries the
@@ -2096,9 +2106,7 @@ static void prepare_engine_for_request(ServerCtx & ctx, const ChatRequest & req)
     // opt flags here are unchanged), so only the always-on block is new
     // when neither is active.
     addendum += build_authoritative_preamble(ctx, inject_dt, mem_root);
-    if (first_user_turn) {
-        addendum += easyai::preamble::build_session_info(ctx.engine.tools());
-    }
+    addendum += easyai::preamble::build_session_info(ctx.engine.tools());
 
     // Find the LAST system message in the client-supplied history.
     // (Most clients put it at index 0, but we walk backwards to be
@@ -2744,8 +2752,14 @@ static void handle_chat_stream(ServerCtx & ctx,
             // Fires once per agentic hop (= once per model turn) so
             // a multi-tool conversation gets one "prompt eval" line
             // per round-trip, matching what llama-server does.
+            // What the model kept of its memory for the first prompt of this
+            // request — the `cache_n` of the closing timings. (Until
+            // 2027-01-01 that field was the size of the memory before the
+            // request, which said nothing about what was reused.)
+            int first_prompt_kept = -1;
             ctx.engine.on_prompt_eval(
                 [&](const easyai::PromptEvalReport & r) {
+                    if (first_prompt_kept < 0) first_prompt_kept = r.n_cached;
                     if (r.n_tokens <= 0) return;
                     const double tps = r.prompt_ms > 0.0
                         ? (r.n_tokens * 1000.0 / r.prompt_ms) : 0.0;
@@ -3148,9 +3162,9 @@ static void handle_chat_stream(ServerCtx & ctx,
             // how many tokens of n_ctx the chat history is occupying
             // RIGHT NOW, including system prompt + every prior turn.
             // We also send n_ctx so the webui doesn't need /props for
-            // the denominator.  cache_n keeps its prior meaning (tokens
-            // already in cache before THIS turn started) for callers
-            // that cared about the prefix-match cache hit ratio.
+            // the denominator.  cache_n is the number of tokens of the
+            // first prompt of this request that were already in the
+            // model's memory and were not read again (prompt reuse).
             const int n_ctx_total = ctx.engine.n_ctx();
             const int n_ctx_used  = perf_after.n_ctx_used;
             done_delta["timings"] = {
@@ -3162,7 +3176,7 @@ static void handle_chat_stream(ServerCtx & ctx,
                 // and how many of them the model accepted; 0 without it
                 {"draft_n",          std::max(0, perf_after.n_drafted        - perf_before.n_drafted)},
                 {"draft_n_accepted", std::max(0, perf_after.n_draft_accepted - perf_before.n_draft_accepted)},
-                {"cache_n",      perf_before.n_ctx_used},
+                {"cache_n",      std::max(0, first_prompt_kept)},
                 {"ctx_used",     n_ctx_used},
                 {"n_ctx",        n_ctx_total},
                 // Single transport-level signal (see above).  The webui
@@ -3958,6 +3972,9 @@ static bool set_model_symlink(const std::string & link_path, const std::string &
         "  mcp_token         --mcp-token <tok>             Bearer token for --mcp (empty = open upstream).\n"
         "  mcp_auth          (INI only)                    on|off - require Bearer on /mcp (cf. --no-mcp-auth).\n"
         "  inject_datetime   --inject-datetime <on|off>    Append authoritative date/time (default on).\n"
+        "  datetime_precision --datetime-precision <p>     day|minute|second (default day). day: the date only,\n"
+        "                                                  so the prompt the model has read can be reused; the\n"
+        "                                                  time of day comes from the datetime tool.\n"
         "  knowledge_cutoff  --knowledge-cutoff <YYYY-MM>  Training-cutoff hint (default 2024-10).\n"
         "  no_think          --no-think                    Strip <think>...</think> from replies.\n"
         "  reasoning         --reasoning <on|off>          Enable model thinking (default on).\n"
@@ -4012,6 +4029,8 @@ static bool set_model_symlink(const std::string & link_path, const std::string &
         "                                              auto picks paged only when the weights exceed memory.\n"
         "  expert_cache     --expert-cache <v>        GPU hot-expert cache in paged mode: auto|off|<MiB>.\n"
         "  no_expert_prefetch --no-expert-prefetch    Paged mode: no read-ahead of routed experts.\n"
+        "  no_prompt_reuse  --no-prompt-reuse         Empty the model's memory at every request (default: keep\n"
+        "                                             what the new prompt shares with the one already read).\n"
         "  numa             --numa <strategy>         distribute|isolate|numactl|mirror.\n"
         "  split_mode       -sm, --split-mode <m>     none|layer|row (multi-GPU split).\n"
         "  rope_scaling     --rope-scaling <type>     none|linear|yarn.\n"
@@ -4132,6 +4151,7 @@ struct ServerArgs {
     // in this file.  ON by default because most users want the model to
     // trust the wall clock instead of guessing about "today".
     bool        inject_datetime  = true;
+    std::string datetime_precision = "day";   // day|minute|second
     std::string knowledge_cutoff = "2024-10";
 
     // Auto-retry-with-nudge cap. When the model finishes a turn with no
@@ -4223,6 +4243,7 @@ struct ServerArgs {
     std::string memory_mode    = "auto";   // auto|gpu|paged
     std::string expert_cache   = "auto";   // auto|off|<MiB> GPU hot-expert cache
     bool        no_expert_prefetch = false;
+    bool        no_prompt_reuse    = false;   // empty the model's memory at every request
     bool        metrics        = false;
     bool        reasoning      = true;   // enable_thinking flag default ON
     bool        no_think       = false;  // strip <think>…</think> from /v1 responses
@@ -4472,6 +4493,7 @@ static const std::vector<FlagDef> & kFlags() {
         { {"--metrics-interval"},  "SERVER", "metrics_interval","metrics_interval",true, SET_INT(&ServerArgs::metrics_interval) },
         { {"--no-think"},          "SERVER", "no_think",       "no_think",       false, SET_BOOL_TRUE(&ServerArgs::no_think) },
         { {"--inject-datetime"},   "SERVER", "inject_datetime","inject_datetime",true,  SET_BOOL_TRUE(&ServerArgs::inject_datetime) },
+        { {"--datetime-precision"},"SERVER", "datetime_precision","datetime_precision",true, SET_STR(&ServerArgs::datetime_precision) },
         { {"--knowledge-cutoff"},  "SERVER", "knowledge_cutoff","knowledge_cutoff",true, SET_STR(&ServerArgs::knowledge_cutoff) },
         { {"--reasoning"},         "SERVER", "reasoning",      "reasoning",      true,  SET_BOOL_TRUE(&ServerArgs::reasoning) },
         { {"--no-mcp-auth"},       "",       "",               "no_mcp_auth",    false, SET_BOOL_TRUE(&ServerArgs::no_mcp_auth) },
@@ -4521,6 +4543,7 @@ static const std::vector<FlagDef> & kFlags() {
         { {"--memory-mode"},       "ENGINE", "memory_mode",    "memory_mode",    true,  SET_STR(&ServerArgs::memory_mode) },
         { {"--expert-cache"},      "ENGINE", "expert_cache",   "expert_cache",   true,  SET_STR(&ServerArgs::expert_cache) },
         { {"--no-expert-prefetch"},"ENGINE", "no_expert_prefetch","no_expert_prefetch",false, SET_BOOL_TRUE(&ServerArgs::no_expert_prefetch) },
+        { {"--no-prompt-reuse"},   "ENGINE", "no_prompt_reuse","no_prompt_reuse",false, SET_BOOL_TRUE(&ServerArgs::no_prompt_reuse) },
         { {"-nkvo","--no-kv-offload"},"ENGINE","no_kv_offload","no_kv_offload",  false, SET_BOOL_TRUE(&ServerArgs::no_kv_offload) },
         { {"--kv-unified"},        "ENGINE", "kv_unified",     "kv_unified",     false, SET_BOOL_TRUE(&ServerArgs::kv_unified) },
         { {"-ctk","--cache-type-k"},"ENGINE","cache_type_k",   "cache_type_k",   true,  SET_STR(&ServerArgs::cache_type_k) },
@@ -6099,6 +6122,13 @@ int main(int argc, char ** argv) {
     auto ctx = std::make_unique<ServerCtx>();
     ctx->default_system   = default_system;
     ctx->inject_datetime  = args.inject_datetime;
+    if (args.datetime_precision != "day" && args.datetime_precision != "minute" &&
+        args.datetime_precision != "second") {
+        std::fprintf(stderr, "easyai-server: datetime_precision must be day, minute or second (got '%s')\n",
+                     args.datetime_precision.c_str());
+        return 2;
+    }
+    ctx->datetime_precision = args.datetime_precision;
     ctx->knowledge_cutoff = args.knowledge_cutoff;
     ctx->verbose          = args.verbose;
     {
@@ -8715,6 +8745,7 @@ int main(int argc, char ** argv) {
         ctx->engine.expert_cache_mb(mb);
         ctx->engine.expert_prefetch(!args.no_expert_prefetch);
     }
+    ctx->engine.prompt_reuse(!args.no_prompt_reuse);
     if (!args.numa.empty())       ctx->engine.numa(args.numa);
     if (!args.split_mode.empty()) ctx->engine.split_mode(args.split_mode);
     if (!args.rope_scaling.empty()) ctx->engine.rope_scaling(args.rope_scaling);

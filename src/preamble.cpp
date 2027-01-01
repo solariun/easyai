@@ -86,9 +86,29 @@ std::string build(const Options & opt) {
         localtime_r(&tt, &lt);
 #endif
         char ts[64], tz[32];
-        std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S %z", &lt);
+        const bool by_day    = opt.datetime_precision == "day";
+        const bool by_minute = opt.datetime_precision == "minute";
+        std::strftime(ts, sizeof(ts),
+                      by_day ? "%Y-%m-%d, %A, UTC%z"
+                             : by_minute ? "%Y-%m-%d %H:%M %z" : "%Y-%m-%d %H:%M:%S %z",
+                      &lt);
         std::strftime(tz, sizeof(tz), "%Z",                    &lt);
 
+        if (by_day) {
+            // No time of day: this text opens every prompt, and a text that
+            // changes makes the model read the whole prompt again.
+            out << "\n\n# AUTHORITATIVE DATE (do not ignore, do not "
+                   "second-guess)\n"
+                << "Current date: " << ts << " (" << tz << ").\n"
+                << "Trust this over any training-data intuition about "
+                   "\"today\".\n"
+                << "If the user mentions \"today\", \"this year\" etc., "
+                   "use the\n"
+                << "value above.  The time of day is NOT given here: when "
+                   "you need\n"
+                << "it (\"now\", \"what time is it\"), call the `datetime` "
+                   "tool.\n";
+        } else {
         out << "\n\n# AUTHORITATIVE DATE/TIME (do not ignore, do not "
                "second-guess)\n"
             << "Current date and time: " << ts << " (" << tz << ").\n"
@@ -98,6 +118,7 @@ std::string build(const Options & opt) {
                "etc., use the\n"
             << "value above.  When unsure, call the `datetime` tool "
                "first.\n";
+        }
 
         if (!opt.knowledge_cutoff.empty()) {
             out << "\n# KNOWLEDGE CUTOFF\n"
