@@ -281,7 +281,7 @@
 ;          OFF on an iGPU / unified memory (measured slower there: the
 ;          cache takes RAM from the page cache and every miss is a copy).
 ;          An integrated GPU with memory of its own: what is free of
-;          that memory, and off when that would hold less than a third
+;          that memory, and off when that would hold less than a quarter
 ;          of the experts (a small cache measured slower than none).
 ;          Qwen4 35B on 16 GiB: 7.6-9.0 -> 12 cold / 17-18 warm tok/s.
 ;          The conversation memory comes out of the same GPU memory:

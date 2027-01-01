@@ -190,7 +190,7 @@ Model loading and inference tunables.
 | `mlock` | bool | `--mlock` | `off` | Pin model weights in RAM. Needs `LimitMEMLOCK=infinity` on the unit. |
 | `no_mmap` | bool | `--no-mmap` | `off` | Required with `mlock` for portability. |
 | `memory_mode` | enum | `--memory-mode` | `auto` | Where the weights live. `gpu` = everything in GPU memory (the historical path; `mlock`/`no_mmap`/`ngl` honoured). `paged` = a MoE model's routed experts stay in the mmap'd GGUF and are read from disk on demand, everything else (attention, shared experts, embeddings, KV) on the GPU; a dense model splits whole layers GPU/disk. `auto` = `paged` only when the tensors exceed RAM − max(4 GiB, RAM/16) (iGPU / CPU-only) or VRAM − max(512 MiB, VRAM/32) (discrete GPU). **An integrated GPU with memory of its own** (a BIOS setting; e.g. 16 GiB on a 680M; known on Linux with amdgpu): `auto` adds that memory and counts only half of what RAM can spare, so a model that fits there loads whole by itself — measured 11 → 27 tok/s (2026-12-31). See [Models larger than memory](#models-larger-than-memory-memory_mode). |
-| `expert_cache` | string | `--expert-cache` | `auto` | GPU hot-expert cache for a paged MoE model (llama.cpp's MoE cache): `auto` (discrete GPU: the VRAM left after the dense weights, KV and compute buffers; iGPU / unified memory: off — the CPU computes the experts from the page cache, measured faster; **integrated GPU with memory of its own: what is free of that memory, and off when that would hold less than a third of the experts** — Qwen4 35B on 16 GiB went from 7.6–9.0 to 12 (cold) and 17–18 tok/s (warm) with 56 % of its experts cached, and *below* no cache with 14 %, 2026-12-31), `off`, or a size in MiB. A large `context` takes the same GPU memory: 524288 tokens leave too little for a cache on 16 GiB. |
+| `expert_cache` | string | `--expert-cache` | `auto` | GPU hot-expert cache for a paged MoE model (llama.cpp's MoE cache): `auto` (discrete GPU: the VRAM left after the dense weights, KV and compute buffers; iGPU / unified memory: off — the CPU computes the experts from the page cache, measured faster; **integrated GPU with memory of its own: what is free of that memory, and off when that would hold less than a quarter of the experts** (a third until 2027-01-01; 26 % measured a little better than none on Qwen4 35B at `context = 262144`) — Qwen4 35B on 16 GiB went from 7.6–9.0 to 12 (cold) and 17–18 tok/s (warm) with 56 % of its experts cached, and *below* no cache with 14 %, 2026-12-31), `off`, or a size in MiB. A large `context` takes the same GPU memory: 524288 tokens leave too little for a cache on 16 GiB. |
 | `no_expert_prefetch` | bool | `--no-expert-prefetch` | `off` | Paged mode: no read-ahead of routed experts (removes the per-layer routing hook). |
 | `no_kv_offload` | bool | `-nkvo`, `--no-kv-offload` | `off` | Keep KV cache on CPU even with GPU layers. |
 | `kv_unified` | bool | `--kv-unified` | `off` | Single unified KV buffer across sequences. |
@@ -1166,8 +1166,8 @@ changed.
 - On an integrated GPU with memory of its own, `auto` gives the cache
   what is free of that memory after the rest of the model, the
   conversation memory and the compute buffers — unless that would hold
-  less than a third of the experts, where a cache measured slower than
-  none. Measured on a 680M with 16 GiB (Qwen4 35B, 18.7 GiB of experts):
+  less than a quarter of the experts (a third until 2027-01-01), where a
+  cache measured slower than none. Measured on a 680M with 16 GiB (Qwen4 35B, 18.7 GiB of experts):
   10.5 GiB cache at `context = 32768` → 12 tok/s cold, 17–18 warm
   (7.6–9.0 without); 9.1 GiB at 131072 → 8.4 / 15.6; 2.7 GiB at 524288 →
   5.9–7.3, which is why that case now gets no cache (7.2 / 8.0 / 9.2

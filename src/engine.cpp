@@ -2078,7 +2078,7 @@ void Engine::Impl::plan_memory(bool force_paged) {
                             info.reason += cache > 0
                                 ? "; GPU expert cache in the GPU's own memory"
                                 : "; GPU expert cache off (what is left of the GPU's own memory would hold "
-                                  "less than a third of the experts — a smaller context leaves more)";
+                                  "less than a quarter of the experts — a smaller context leaves more)";
                         } else {
                             const std::uint64_t avail = dmd[0].free > 0 ? (std::uint64_t) dmd[0].free : gpu_free;
                             cache = paging::auto_expert_cache_bytes(avail, need, in.model.expert_bytes,

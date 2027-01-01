@@ -144,12 +144,17 @@ std::uint64_t auto_expert_cache_bytes(std::uint64_t available, std::uint64_t gpu
 // The same for an integrated GPU with memory of its own (`own_free` = the
 // free part of that memory). Two differences from a discrete card: nothing
 // but that memory counts as available, and a cache that would hold less
-// than a third of the experts is 0. Measured on a 680M with 16 GiB
+// than a quarter of the experts is 0. Measured on a 680M with 16 GiB
 // (2026-12-31): Qwen4 35B with 56 % of its experts cached, 9 → 12–18
 // tok/s; with 14 % (a 524288-token context takes the memory) 5.9–7.3, below
-// no cache at all (7.6–9.0); Nemotron 30B with 26 % crawled and the GPU
-// reset. A small cache spends its time loading experts into the GPU. The
-// third is set between the measured 26 % (bad) and 42 % (good).
+// no cache at all (7.6–9.0). A small cache spends its time loading experts
+// into the GPU. The limit was a third until 2027-01-01, because Nemotron
+// 30B with 26 % crawled and the GPU reset (llama.cpp of 2026-12-19; not
+// known whether the cache works for that architecture at all). On the
+// llama.cpp of 2026-12-31 Qwen4 35B with 26 % (262144-token context) ran
+// a little better than with none: 7.6 / 8.0 against 6.5 / 7.9 tok/s, and
+// 19 s less before the first token. Hence a quarter: between the measured
+// 14 % (bad) and 26 % (not worse).
 std::uint64_t own_memory_expert_cache_bytes(std::uint64_t own_free, std::uint64_t gpu_need,
                                             std::uint64_t expert_bytes);
 

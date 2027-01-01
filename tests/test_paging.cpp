@@ -162,12 +162,20 @@ int main() {
     CHECK(auto_expert_cache_bytes(24 * GiB, 12 * GiB, 200 * GiB, 64 * GiB, false) == 11 * GiB); // discrete: 1 GiB margin
     CHECK(auto_expert_cache_bytes(24 * GiB, 12 * GiB, 5 * GiB, 64 * GiB, false) == 5 * GiB);    // capped at the experts
     CHECK(auto_expert_cache_bytes(13 * GiB, 12 * GiB, 200 * GiB, 64 * GiB, false) == 0);        // < 1 GiB left
-    // integrated GPU with its own memory: only a cache that holds a third of the experts
+    // integrated GPU with its own memory: only a cache that holds a quarter of the experts
     CHECK(own_memory_expert_cache_bytes(16 * GiB, 4 * GiB, 19 * GiB) == 11 * GiB);   // Qwen4 35B, small context
     CHECK(own_memory_expert_cache_bytes(16 * GiB, 12 * GiB, 19 * GiB) == 0);         // 3 GiB of 19: off
     CHECK(own_memory_expert_cache_bytes(16 * GiB, 4 * GiB, 5 * GiB) == 5 * GiB);     // never more than the experts
-    CHECK(own_memory_expert_cache_bytes(16 * GiB, 8 * GiB, 21 * GiB) == 7 * GiB);    // exactly a third: on
-    CHECK(own_memory_expert_cache_bytes(16 * GiB, 9 * GiB, 21 * GiB) == 0);          // 6 of 21: off
+    CHECK(own_memory_expert_cache_bytes(16 * GiB, 10 * GiB, 20 * GiB) == 5 * GiB);   // exactly a quarter: on
+    CHECK(own_memory_expert_cache_bytes(16 * GiB, 11 * GiB, 20 * GiB) == 0);         // 4 of 20: off
+    CHECK(own_memory_expert_cache_bytes(16 * GiB, 9 * GiB, 21 * GiB) == 6 * GiB);    // 6 of 21 (29 %): on since 2027-01-01
+    {   // the box, Qwen4 35B UD-Q4_K_M (20 703 084 544 bytes of experts), numbers from the server's log:
+        const std::uint64_t MiB = 1024ull * 1024ull, experts = 20703084544ull;
+        const std::uint64_t need_256k = 2442 * MiB + 3400 * MiB + 4239 * MiB;       // model + KV + compute at 262144
+        const std::uint64_t need_524k = 16 * GiB - 1 * GiB - 2765 * MiB;            // left a 2.7 GiB cache (14 %)
+        CHECK(own_memory_expert_cache_bytes(16 * GiB, need_256k, experts) == 16 * GiB - need_256k - 1 * GiB);  // 5.2 GiB, 26 %: on
+        CHECK(own_memory_expert_cache_bytes(16 * GiB, need_524k, experts) == 0);                               // 14 %: off
+    }
     CHECK(own_memory_expert_cache_bytes(4 * GiB, 8 * GiB, 21 * GiB) == 0);           // nothing left at all
     CHECK(dense_gpu_layers(81 * GiB, 80, 40 * GiB) == 39);
     CHECK(dense_gpu_layers(81 * GiB, 80, 500 * GiB) == 80);

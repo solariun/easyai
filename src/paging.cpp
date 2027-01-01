@@ -330,7 +330,7 @@ std::uint64_t auto_expert_cache_bytes(std::uint64_t available, std::uint64_t gpu
 std::uint64_t own_memory_expert_cache_bytes(std::uint64_t own_free, std::uint64_t gpu_need,
                                             std::uint64_t expert_bytes) {
     const std::uint64_t cache = auto_expert_cache_bytes(own_free, gpu_need, expert_bytes, 0, /*unified=*/false);
-    if (cache < expert_bytes / 3) return 0;   // too small to pay — see paging.hpp
+    if (cache < expert_bytes / 4) return 0;   // too small to pay — see paging.hpp
     return cache;
 }
 

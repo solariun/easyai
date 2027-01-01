@@ -709,9 +709,10 @@ planner works as before.
 paged model on such a GPU gets: free own memory − what the rest of the
 model, the conversation memory and the compute buffers take (dry run) −
 1 GiB, capped at the size of the experts. **A cache that would hold less
-than a third of the experts stays off** — measured below: a small cache is
+than a quarter of the experts stays off** (a third until 2027-01-01, see
+"context 262144 on the box") — measured below: a small cache is
 slower than none. The reason is written to the log and `/health`
-("… would hold less than a third of the experts — a smaller context
+("… would hold less than a quarter of the experts — a smaller context
 leaves more"). A cache the driver refuses (Nemotron: 11.4 GiB asked for
 4.3 GiB in one buffer) is dropped and the model loads without it; it is
 *not* retried smaller, for the same reason.
@@ -898,10 +899,26 @@ the B-tree question twice, `reasoning_effort = max`):
 - **The context is paid in GPU memory**: the conversation memory takes
   3.3 GiB at 262144 and 1.7 GiB at 131072, and the work buffers grow with
   it. What is left decides the cache, and the cache decides the speed.
-- **A 26 % cache is not a loss**: about 19 s less before the first token
-  in both runs, generation equal or a little better. The one-third rule
-  was set between a measured loss at 14 % and a measured gain at 41 %;
-  this puts a point at 26 %. Two questions, one model: not changed yet.
+- **A 26 % cache is not a loss on this model**: about 19 s less before
+  the first token in both runs, generation equal or a little better.
+- **The rule is now a quarter** (Gustavo, 2027-01-01; it was a third).
+  `own_memory_expert_cache_bytes()` in `src/paging.cpp`: a cache below
+  `expert_bytes / 4` is 0. With the numbers of this box the planner gives
+  Qwen4 35B UD 5.2 GiB at 262144 (16 GiB − 9.8 GiB for model, conversation
+  memory and work buffers − 1 GiB), which is 26 % and now on; the 14 % of
+  524288 stays off. Both cases are in `tests/test_paging.cpp`.
+- **What the third was based on, and the risk that stays.** Two measured
+  points on the llama.cpp of 2026-12-19: Qwen4 with 14 % was slower than
+  with no cache, and Nemotron 30B with 26 % (`expert_cache = 5700`) wrote
+  436 characters in 173 s and then the GPU reset. That model is deleted,
+  so it cannot be measured again on the new llama.cpp; whether it was the
+  size of the cache or the architecture (`nemotron_h_moe`) is not known.
+  The quarter rests on one model and two questions. The models on the box
+  that it can change: Qwen4 35B UD and Coder, at contexts of roughly
+  150 000 to 280 000 tokens. Nemotron 120B, Qwen 177B and Mistral 5 Nano
+  have too many experts for a quarter to fit in 16 GiB.
+- **Not proven yet**: the installed server turning the cache on by itself
+  at 262144, and its speed. After the next install.
 - The third question (Python) thought for the whole 900 s without an
   answer at 262144 with `reasoning_effort = max`; not a speed number.
 - No GPU reset in any of these runs.
@@ -960,8 +977,9 @@ throwaway unit).
 - Whether `spec_type = auto` should stay off on a paged model (above).
 - Mistral 5 Nano: see "Moved to llama.cpp `6ea86e8`" above — it runs
   now, at about 2 tok/s.
-- Whether the one-third rule for the GPU cache should become one quarter
-  (2027-01-01 below: a 26 % cache measured a little faster than none).
+- The quarter rule for the GPU cache (2027-01-01 above): measured on one
+  model with a forced cache; the automatic choice on the installed
+  server, and any other model in the 25–33 % band, not measured.
 - `rope_scaling = yarn`, `rope_freq_scale = 4` in the installed file:
   Qwen4 is trained for 1 048 576 tokens, so no stretching is needed at
   262 144; the log says "custom YaRN scaling detected … n_ctx_train

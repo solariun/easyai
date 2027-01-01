@@ -241,8 +241,14 @@ UD-Q4_K_M on a Radeon 680M with 16 GiB of its own:
 | 262144 | 5.1 GiB, forced (`expert_cache = 5200`) | 7.6 / 8.0 | 72 / 52 s |
 | 131072 | 8.2 GiB, automatic | 10.0 / 10.3 | 51 / 39 s |
 
-Halving 524288 to 262144 changes nothing by itself; 131072 is the first
-size that leaves room for a cache the automatic rule accepts. Details:
+Halving 524288 to 262144 changed nothing by itself: the automatic rule
+wanted a cache of at least a third of the experts, and 262144 leaves room
+for 26 %. Since that 26 % cache measured a little better than none, **the
+rule is now a quarter**, so `expert_cache = auto` turns the cache on at
+262144 for this model. Not measured on the installed server yet. The
+third had a second reason, which stays a risk: another model (Nemotron
+30B, on the llama.cpp of 2026-12-19) crawled and reset the GPU with a
+26 % cache. `expert_cache = off` turns the cache off. Details:
 [`spec.md`](spec.md), "2027-01-01 — context 262144 on the box".
 
 ### 2026-12-31 — llama.cpp of 2026-12-31, Mistral 5 Nano, one way to upgrade
@@ -364,8 +370,8 @@ defaults do it:
   own** (plus half of what the main memory can spare): a model that fits
   there loads whole.
 - **`expert_cache = auto` uses that memory** for a model that does not
-  fit — unless it would hold less than a third of the experts, where a
-  cache measured slower than none. A very large `context` takes the same
+  fit — unless it would hold less than a quarter of the experts (a third
+  until 2027-01-01), where a cache measured slower than none. A very large `context` takes the same
   memory: with `context = 524288` Qwen4 fell to 5.9–7.3 tok/s with the
   small cache that was left (7.2–9.2 now that the rule leaves it off),
   with 131072 it kept 8.4 / 15.6.
