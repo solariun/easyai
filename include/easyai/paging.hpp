@@ -51,6 +51,7 @@ struct GgufFootprint {
     std::uint32_t n_layer       = 0;   // <arch>.block_count
     std::uint32_t n_expert      = 0;   // <arch>.expert_count (0 = dense)
     std::uint32_t n_expert_used = 0;   // <arch>.expert_used_count
+    std::uint32_t n_nextn       = 0;   // <arch>.nextn_predict_layers: MTP heads in the file (0 = none)
     bool moe() const { return expert_bytes > 0 && n_expert > 0; }
 };
 
@@ -85,6 +86,11 @@ struct PlanInput {
     std::uint64_t ram_total       = 0;   // MemTotal
     std::uint64_t gpu_total       = 0;   // 0 = no GPU device
     bool          unified_memory  = false; // iGPU / APU: GPU memory IS system RAM
+    // … except the part the firmware gave the integrated GPU as its own
+    // (the BIOS "UMA frame buffer"/"VRAM" size: 16 GiB on a 32 GB machine
+    // leaves Linux 15 GiB). It is not in ram_total and nothing but the GPU
+    // can use it. 0 = none, or not known (gpu_own_memory()).
+    std::uint64_t gpu_own         = 0;
 };
 
 struct MemoryPlan {
@@ -100,7 +106,19 @@ std::uint64_t memory_reserve(std::uint64_t total);
 // Auto rule: weights fit when tensor_bytes <= budget, where budget is
 // RAM − reserve on unified-memory or CPU-only machines and VRAM − reserve
 // on a discrete GPU. A model that fits keeps the full-GPU path untouched.
+// An integrated GPU with memory of its own adds that memory (less a small
+// overhead) and then counts only half of what main memory can spare: the
+// borrowed half competes with the page cache, the conversation memory and
+// the system, and such machines usually have no swap. Never less than the
+// plain unified budget. Measured on a 680M with 16 GiB of its own
+// (2026-12-31): a 13.4 GiB model 11 → 28 tok/s whole in GPU memory.
 MemoryPlan plan_memory(const PlanInput & in);
+
+// Memory an integrated GPU has of its own and how much of it is in use,
+// for the device with this PCI id ("0000:e4:00.0", ggml's device_id).
+// Known on Linux with the amdgpu driver (mem_info_vram_total/_used);
+// false elsewhere — then the planner works as before.
+bool gpu_own_memory(const char * pci_id, std::uint64_t & total, std::uint64_t & used);
 
 // Physical RAM (MemTotal) and what can still be had without swapping
 // (MemAvailable on Linux; total on platforms without it). 0 = unknown.
@@ -113,12 +131,27 @@ std::uint64_t ram_available_bytes();
 //   expert_bytes upper bound (caching more than every expert is useless)
 //   unified      iGPU / APU: always 0 — the cache would copy experts into
 //                the RAM the page cache needs, and the CPU computes them
-//                from the page cache as fast (measured, see spec.md)
+//                from the page cache as fast (measured, see spec.md).
+//                An integrated GPU with memory of its own is NOT this
+//                case: pass false, and that memory's free part as
+//                `available` (measured 8 → 19 tok/s, spec.md)
 // Discrete GPU: available − gpu_need − 1 GiB margin, capped at
 // expert_bytes; 0 when less than 1 GiB would be left for it.
 std::uint64_t auto_expert_cache_bytes(std::uint64_t available, std::uint64_t gpu_need,
                                       std::uint64_t expert_bytes, std::uint64_t ram_total,
                                       bool unified);
+
+// The same for an integrated GPU with memory of its own (`own_free` = the
+// free part of that memory). Two differences from a discrete card: nothing
+// but that memory counts as available, and a cache that would hold less
+// than a third of the experts is 0. Measured on a 680M with 16 GiB
+// (2026-12-31): Qwen4 35B with 56 % of its experts cached, 9 → 12–18
+// tok/s; with 14 % (a 524288-token context takes the memory) 5.9–7.3, below
+// no cache at all (7.6–9.0); Nemotron 30B with 26 % crawled and the GPU
+// reset. A small cache spends its time loading experts into the GPU. The
+// third is set between the measured 26 % (bad) and 42 % (good).
+std::uint64_t own_memory_expert_cache_bytes(std::uint64_t own_free, std::uint64_t gpu_need,
+                                            std::uint64_t expert_bytes);
 
 // Dense model too big for the GPU: how many of its n_layer layers go to
 // the GPU (the rest are read from the mmap'd file by the CPU backend).

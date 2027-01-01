@@ -431,6 +431,49 @@ if (EASYAI_BUILD_SERVICES)
     target_include_directories(easyai-graphicx SYSTEM PRIVATE
         ${EASYAI_GRAPHICX_DIR}/third_party)
 
+    # INIx (third_party/INIx submodule) — INI files with rules, and the
+    # editor drawn from those rules.  easyai-settings is the ONE description
+    # of every easyai.ini key (src/settings.cpp) on top of it; the web
+    # configurator in easyai-server and the terminal one (easyai-config)
+    # are both drawn from it.  Kept out of libeasyai on purpose.
+    set(EASYAI_INIX_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/INIx)
+    if (NOT EXISTS ${EASYAI_INIX_DIR}/src/Schema.cpp)
+        message(FATAL_ERROR "easyai: third_party/INIx is missing — run "
+                            "`git submodule update --init third_party/INIx`")
+    endif()
+    # the editor's page files become C++ arrays (INIx's own tools/embed.cpp)
+    add_executable(easyai-inix-embed ${EASYAI_INIX_DIR}/tools/embed.cpp)
+    set(EASYAI_INIX_WEB
+        ${EASYAI_INIX_DIR}/web/inix-editor.js
+        ${EASYAI_INIX_DIR}/web/inix-editor.css
+        ${EASYAI_INIX_DIR}/web/inix-page.html)
+    set(EASYAI_INIX_GEN ${CMAKE_CURRENT_BINARY_DIR}/inix-gen)
+    add_custom_command(
+        OUTPUT  ${EASYAI_INIX_GEN}/Assets.h
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${EASYAI_INIX_GEN}
+        COMMAND easyai-inix-embed ${EASYAI_INIX_GEN}/Assets.h ${EASYAI_INIX_WEB}
+        DEPENDS easyai-inix-embed ${EASYAI_INIX_WEB}
+        VERBATIM)
+    file(GLOB EASYAI_INIX_SOURCES ${EASYAI_INIX_DIR}/src/*.cpp)
+    add_library(easyai-inix STATIC ${EASYAI_INIX_SOURCES} ${EASYAI_INIX_GEN}/Assets.h)
+    target_include_directories(easyai-inix
+        PUBLIC  ${EASYAI_INIX_DIR}/include
+        PRIVATE ${EASYAI_INIX_DIR}/src ${EASYAI_INIX_GEN})
+    find_package(Threads REQUIRED)
+    target_link_libraries(easyai-inix PUBLIC Threads::Threads)
+
+    add_library(easyai-settings STATIC src/settings.cpp)
+    target_include_directories(easyai-settings PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(easyai-settings PUBLIC easyai-inix PRIVATE easyai)
+    target_link_libraries(easyai-server PRIVATE easyai-settings)
+
+    # easyai-config — the terminal configurator: every easyai.ini key with
+    # the control its type calls for and its explanation, from the same
+    # description as the web one.  Also checks / gets / sets from scripts.
+    add_executable(easyai-config services/easyai_config.cpp services/easyai_config_tui.cpp)
+    target_include_directories(easyai-config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/services)
+    target_link_libraries(easyai-config PRIVATE easyai-settings easyai-graphicx easyai)
+
     add_executable(easy-code
         services/easy_code.cpp
         services/easy_code_tui.cpp
@@ -498,6 +541,18 @@ if (EASYAI_BUILD_TESTS)
     add_executable(easyai-test-local-models tests/test_local_models.cpp)
     target_link_libraries(easyai-test-local-models PRIVATE easyai)
     add_test(NAME local_models COMMAND easyai-test-local-models)
+    if (TARGET easyai-settings)
+        add_executable(easyai-test-settings tests/test_settings.cpp)
+        target_link_libraries(easyai-test-settings PRIVATE easyai-settings easyai)
+        add_test(NAME settings COMMAND easyai-test-settings ${CMAKE_CURRENT_SOURCE_DIR})
+    endif()
+    # the terminal configurator, driven by keys on Graphicx's test screen
+    if (TARGET easyai-settings AND TARGET easyai-graphicx)
+        add_executable(easyai-test-config-tui tests/test_config_tui.cpp services/easyai_config_tui.cpp)
+        target_include_directories(easyai-test-config-tui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/services)
+        target_link_libraries(easyai-test-config-tui PRIVATE easyai-settings easyai-graphicx easyai)
+        add_test(NAME config_tui COMMAND easyai-test-config-tui ${CMAKE_CURRENT_SOURCE_DIR})
+    endif()
     add_test(NAME installer COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_installer.sh)
     add_test(NAME ini_keys COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ini_keys.sh)
 endif()
@@ -543,7 +598,8 @@ if (EASYAI_INSTALL)
             easyai-server
             easyai-mcp-server
             easyai-chat
-            easyai-agent)
+            easyai-agent
+            easyai-config)
         if (CURL_FOUND)
             list(APPEND _easyai_install_bins easyai-recipes)
         endif()

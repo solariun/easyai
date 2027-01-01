@@ -51,6 +51,14 @@ name="no bare libeasyai.so install"; check test "$(grep -c 'install -Dm644 .*lib
 name="post-install self-test";  check grep -q 'LD_LIBRARY_PATH="\$LIB_DEST" "\$install_prefix/bin/easyai-server" --config /dev/null --assistant-options' "$script"
 name="re-exec the checkout installer"; check grep -q 'exec bash "\$checkout_installer"' "$script"
 name="reset-failed before start"; check test "$(grep -c 'systemctl reset-failed "\$service_name"' "$script")" -ge 2
+# 2027-01-01: three restarts from the dashboard within a minute hit the unit's
+# StartLimitBurst=2 and left the service failed. The server now runs
+# `systemctl reset-failed` before a start or restart someone asked for.
+server_cpp="$here/../services/server.cpp"
+name="dashboard restart clears the start counter"; check grep -q 'cmds.push_back({sc, "reset-failed", name + ".service"})' "$server_cpp"
+name="dashboard: no bare systemctl action left";   check test "$(grep -c 'run_capture({sc, action, name' "$server_cpp")" = 0
+name="dashboard actions go through run_action";    check test "$(grep -c 'admin::run_action(sc, name, action, err)' "$server_cpp")" = 2
+name="unit keeps its crash limit";                 check test "$(server_unit | grep -cE '^StartLimitBurst=2$')" = 1
 name="purge drops wants links"; check grep -qF '/etc/systemd/system/*.wants/"$unit"' "$script"
 name="espeak never automatic";  check test "$(grep -c 'engine = espeak after apt' "$script")" = 0
 name="model ownership pass";    check grep -q 'chown -h -c "\$service_user":"\$service_group"' "$script"
@@ -147,14 +155,16 @@ name="ci_clone_llama.sh parses";       check bash -n "$ci_clone"
 name="no unpinned llama.cpp clone in CI"; check test "$(grep -hE 'git clone .*llama\.cpp' "$wf"/*.yml | wc -l)" = 0
 name="every CI job uses the pinned clone"; check test "$(grep -h 'bash scripts/ci_clone_llama.sh ../llama.cpp' "$wf"/*.yml | wc -l)" = 6
 
-# ---- --latest (2026-12-19): newest llama.cpp / whisper.cpp / submodules ----
-# The real fetch_repo on temp repos: a pinned (detached) checkout moves to
-# the upstream tip and back, submodules follow their remote with --latest
-# and return to the recorded commit without it.
-name="--latest sets both refs";       check grep -q '^    llama_ref="latest"$' "$script"
-name="--latest implies --upgrade";    check grep -q -- '--latest)           do_latest=1; do_upgrade=1; shift ;;' "$script"
-name="cmake gets EASYAI_SUBMODULE_UPDATE"; check grep -q -- '-DEASYAI_SUBMODULE_UPDATE=$(\[\[ $do_latest -eq 1 \]\] && echo OFF || echo ON)' "$script"
-name="build failure names --latest";  check grep -q 'cmake --build build -j "$jobs" || die "build failed$latest_hint"' "$script"
+# ---- --upgrade is the one way to update (2026-12-31; --latest is gone) -------
+# The real fetch_repo on temp repos: --upgrade pulls easyai and brings every
+# submodule, down the line, to the commit the pulled checkout records — also
+# one that sat at a newer commit; a pinned (detached) llama.cpp checkout
+# moves to the upstream tip with `--llama-ref latest` and back to the pin.
+name="--latest is refused";           check grep -q -- '--latest)           echo "--latest is gone: --upgrade updates' "$script"
+name="no do_latest left";             check test "$(grep -c 'do_latest' "$script")" = 0
+name="no submodule --remote";         check test "$(grep -c -- 'submodule update --init --recursive --remote' "$script")" = 0
+name="cmake always updates submodules"; check grep -q -- '-DEASYAI_SUBMODULE_UPDATE=ON )' "$script"
+name="build failure names the latest refs"; check grep -q 'cmake --build build -j "$jobs" || die "build failed$latest_hint"' "$script"
 lt="$tmpd/latest"; mkdir -p "$lt"
 (
     cd "$lt" || exit 1
@@ -164,20 +174,30 @@ lt="$tmpd/latest"; mkdir -p "$lt"
     q git init -b master up; git -C up commit -q --allow-empty -m l1; l1=$(git -C up rev-parse HEAD)
     q git clone up pinned; git -C pinned checkout -q --detach "$l1"
     git -C up commit -q --allow-empty -m l2; l2=$(git -C up rev-parse HEAD)
-    q git init -b main sub; git -C sub commit -q --allow-empty -m s1; s1=$(git -C sub rev-parse HEAD)
+    # easyai -> third/sub -> deep/nested: a submodule with a submodule of its own
+    q git init -b main nested; git -C nested commit -q --allow-empty -m n1
+    q git init -b main sub; ( cd sub && q git submodule add "$lt/nested" deep/nested && git commit -q -m s1 )
     q git init -b main eup; ( cd eup && q git submodule add "$lt/sub" third/sub && git commit -q -m e1 )
     q git clone --recurse-submodules eup easyai
-    git -C sub commit -q --allow-empty -m s2; s2=$(git -C sub rev-parse HEAD)
+    # upstream moves all three: nested n2, sub records it (s2), easyai records s2 (e2)
+    git -C nested commit -q --allow-empty -m n2; n2=$(git -C nested rev-parse HEAD)
+    ( cd sub && q git submodule update --init && q git -C deep/nested pull && git add deep/nested && git commit -q -m s2 ); s2=$(git -C sub rev-parse HEAD)
+    ( cd eup && q git submodule update --init --recursive && q git -C third/sub pull && git add third/sub && git commit -q -m e2 ); e2=$(git -C eup rev-parse HEAD)
+    # and one commit further that easyai does not record
+    git -C sub commit -q --allow-empty -m s3; s3=$(git -C sub rev-parse HEAD)
     { echo 'log(){ :; }; warn(){ :; }; die(){ exit 1; }'
       awk '/^fetch_repo\(\) \{/{p=1} p{print} p&&/^}/{exit}' "$script"; } > fn.sh
-    run() { ( source ./fn.sh; do_upgrade=1; do_latest=$1; easyai_dir="$lt/easyai"; fetch_repo "$2" "$3" "$4" ) >/dev/null 2>&1; }
-    run 1 "$lt/pinned" x latest;      echo "pinned->latest $([[ $(git -C pinned rev-parse HEAD) == "$l2" ]] && echo 1)"
-    run 0 "$lt/pinned" x "$l1";       echo "latest->pin $([[ $(git -C pinned rev-parse HEAD) == "$l1" ]] && echo 1)"
-    run 1 "$lt/easyai" x "";          echo "sub->remote $([[ $(git -C easyai/third/sub rev-parse HEAD) == "$s2" ]] && echo 1)"
-    run 0 "$lt/easyai" x "";          echo "sub->recorded $([[ $(git -C easyai/third/sub rev-parse HEAD) == "$s1" ]] && echo 1)"
-    run 1 "$lt/fresh" "$lt/up" latest; echo "clone+latest $([[ $(git -C fresh rev-parse HEAD) == "$l2" ]] && echo 1)"
+    run() { ( source ./fn.sh; do_upgrade=1; easyai_dir="$lt/easyai"; fetch_repo "$1" "$2" "$3" ) >/dev/null 2>&1; }
+    run "$lt/pinned" x latest;      echo "pinned->latest $([[ $(git -C pinned rev-parse HEAD) == "$l2" ]] && echo 1)"
+    run "$lt/pinned" x "$l1";       echo "latest->pin $([[ $(git -C pinned rev-parse HEAD) == "$l1" ]] && echo 1)"
+    run "$lt/easyai" x "";          echo "upgrade-pulls $([[ $(git -C easyai rev-parse HEAD) == "$e2" ]] && echo 1)"
+                                    echo "upgrade-sub $([[ $(git -C easyai/third/sub rev-parse HEAD) == "$s2" ]] && echo 1)"
+                                    echo "upgrade-nested $([[ $(git -C easyai/third/sub/deep/nested rev-parse HEAD) == "$n2" ]] && echo 1)"
+    q git -C easyai/third/sub fetch; q git -C easyai/third/sub checkout --detach "$s3"
+    run "$lt/easyai" x "";          echo "sub->recorded $([[ $(git -C easyai/third/sub rev-parse HEAD) == "$s2" ]] && echo 1)"
+    run "$lt/fresh" "$lt/up" latest; echo "clone+latest $([[ $(git -C fresh rev-parse HEAD) == "$l2" ]] && echo 1)"
 ) > "$lt/out" 2>&1
-for c in pinned-\>latest latest-\>pin sub-\>remote sub-\>recorded clone+latest; do
+for c in pinned-\>latest latest-\>pin upgrade-pulls upgrade-sub upgrade-nested sub-\>recorded clone+latest; do
     name="fetch_repo $c"; check grep -q "^$c 1$" "$lt/out"
 done
 

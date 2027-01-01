@@ -119,6 +119,41 @@ int main() {
         CHECK(p.mode == MemoryMode::Paged);
         CHECK(p.reason.find("dense") != std::string::npos);
     }
+    {   // integrated GPU with 16 GiB of its own on a 32 GB machine (Linux sees 15.5 GiB)
+        PlanInput in;
+        in.ram_total = 15 * GiB + GiB / 2;
+        in.gpu_total = 27 * GiB;
+        in.unified_memory = true;
+        const std::uint64_t plain = in.ram_total - memory_reserve(in.ram_total);   // 11.5 GiB
+        in.model = moe(13 * GiB + GiB / 2, 9 * GiB);
+        CHECK(plan_memory(in).mode == MemoryMode::Paged);        // without the own memory: does not fit
+        in.gpu_own = 16 * GiB;
+        auto p = plan_memory(in);
+        CHECK(p.mode == MemoryMode::Gpu);                         // with it: whole in GPU memory
+        CHECK(p.weight_budget == 16 * GiB - GiB / 2 + plain / 2); // own − overhead + half of what RAM spares
+        CHECK(p.reason.find("of its own") != std::string::npos);
+        in.model = moe(34 * GiB, 19 * GiB);
+        p = plan_memory(in);
+        CHECK(p.mode == MemoryMode::Paged);                       // too big either way
+        CHECK(p.reason.find("of its own") != std::string::npos);
+        in.gpu_total = 18 * GiB;                                  // never more than the device holds
+        CHECK(plan_memory(in).weight_budget == 18 * GiB - 18 * GiB / 32);
+        in.gpu_total = 27 * GiB;
+        in.gpu_own = 512ull * 1024 * 1024;                        // a small share adds nothing: plain rule
+        p = plan_memory(in);
+        CHECK(p.weight_budget == plain);
+        CHECK(p.reason.find("of its own") == std::string::npos);
+        in.unified_memory = false;                                // a discrete card ignores the field
+        in.gpu_own = 16 * GiB;
+        CHECK(plan_memory(in).weight_budget == 27 * GiB - 27 * GiB / 32);
+    }
+    {   // own-memory reader: refuses anything that is not a PCI id
+        std::uint64_t t = 1, u = 1;
+        CHECK(!gpu_own_memory(nullptr, t, u) && t == 0 && u == 0);
+        CHECK(!gpu_own_memory("", t, u));
+        CHECK(!gpu_own_memory("../../etc", t, u));
+        CHECK(!gpu_own_memory("ffff:ff:1f.7", t, u));             // no such device
+    }
     CHECK(memory_reserve(16 * GiB) == 4 * GiB);
     CHECK(memory_reserve(128 * GiB) == 8 * GiB);
 
@@ -127,6 +162,13 @@ int main() {
     CHECK(auto_expert_cache_bytes(24 * GiB, 12 * GiB, 200 * GiB, 64 * GiB, false) == 11 * GiB); // discrete: 1 GiB margin
     CHECK(auto_expert_cache_bytes(24 * GiB, 12 * GiB, 5 * GiB, 64 * GiB, false) == 5 * GiB);    // capped at the experts
     CHECK(auto_expert_cache_bytes(13 * GiB, 12 * GiB, 200 * GiB, 64 * GiB, false) == 0);        // < 1 GiB left
+    // integrated GPU with its own memory: only a cache that holds a third of the experts
+    CHECK(own_memory_expert_cache_bytes(16 * GiB, 4 * GiB, 19 * GiB) == 11 * GiB);   // Qwen4 35B, small context
+    CHECK(own_memory_expert_cache_bytes(16 * GiB, 12 * GiB, 19 * GiB) == 0);         // 3 GiB of 19: off
+    CHECK(own_memory_expert_cache_bytes(16 * GiB, 4 * GiB, 5 * GiB) == 5 * GiB);     // never more than the experts
+    CHECK(own_memory_expert_cache_bytes(16 * GiB, 8 * GiB, 21 * GiB) == 7 * GiB);    // exactly a third: on
+    CHECK(own_memory_expert_cache_bytes(16 * GiB, 9 * GiB, 21 * GiB) == 0);          // 6 of 21: off
+    CHECK(own_memory_expert_cache_bytes(4 * GiB, 8 * GiB, 21 * GiB) == 0);           // nothing left at all
     CHECK(dense_gpu_layers(81 * GiB, 80, 40 * GiB) == 39);
     CHECK(dense_gpu_layers(81 * GiB, 80, 500 * GiB) == 80);
     CHECK(dense_gpu_layers(81 * GiB, 80, 1 * GiB) == 0);

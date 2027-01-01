@@ -161,6 +161,21 @@
   .login input{width:100%;margin:14px 0 10px;text-align:center}
   .login .err{color:var(--bad);font-size:12px;min-height:16px}
   .hide{display:none!important}
+  /* Settings tab: the INIx editor in this page's colours */
+  .ixHost{--ix-bg:var(--bg);--ix-panel:var(--bg2);--ix-field:#2a3133;--ix-line:var(--line);--ix-text:var(--fg);
+    --ix-dim:var(--mut);--ix-accent:var(--acc);--ix-on-accent:#1c0f07;--ix-bad:var(--bad);--ix-warn:var(--marg);
+    height:calc(100vh - 300px);min-height:560px;border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+  .setParts{padding:10px 14px;margin-bottom:12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--bg2)}
+  .setRow{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:4px 0}
+  .setKind{width:112px;color:var(--mut);font-size:13px}
+  .setChips{display:flex;flex-wrap:wrap;gap:6px;flex:1;min-width:120px}
+  .setChip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:2px 4px 2px 10px;font-size:13px}
+  .setChip button{border:none;background:none;color:var(--mut);padding:0 6px;border-radius:999px}
+  .setChip button:hover{color:#ffc7c2}
+  .setRestart{margin-left:auto;color:var(--marg);font-size:13px}
+  .setToken{margin-top:8px;padding:8px 10px;border:1px solid var(--marg);border-radius:8px;font-size:13px}
+  .setToken code{font:12px var(--mono);word-break:break-all}
+  @media (max-width:720px){.ixHost{height:auto;min-height:0;overflow:visible}.setKind{width:100%}}
 
   .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#2c3335;border:1px solid var(--line);
     border-radius:10px;padding:11px 16px;z-index:40;box-shadow:0 8px 30px rgba(0,0,0,.4);max-width:90vw}
@@ -198,6 +213,7 @@
   <button data-tab="downloads">Downloads</button>
   <button data-tab="assistant">Assistant</button>
   <button data-tab="status">Status</button>
+  <button data-tab="settings">Settings</button>
   <button data-tab="services">Services</button>
 </nav>
 
@@ -347,6 +363,28 @@
   </section>
 
   <!-- SERVICES: systemd state + start/stop/restart of the easyai-server unit, INI editor -->
+  <section id="tab-settings" class="hide">
+    <div class="toolbar" style="margin-bottom:10px">
+      <b style="font-size:15px">Settings</b>
+      <span class="muted small">every key of easyai.ini, checked before it is saved</span>
+      <span class="setRestart hide" id="setRestart">Saved. The server reads the file when it starts.
+        <button class="btn acc small" onclick="settingsRestart()">Restart now</button></span>
+    </div>
+    <div class="panel setParts">
+      <div class="setRow"><span class="setKind">Model profiles</span><span id="setProfiles" class="setChips"></span>
+        <input id="setNewProfile" placeholder="start of a model's file name, e.g. Qwen4" size="34" aria-label="New model profile">
+        <button class="btn small" onclick="settingsPart('add','profile',$('#setNewProfile').value)">Add profile</button></div>
+      <div class="setRow"><span class="setKind">Peer models</span><span id="setPeers" class="setChips"></span>
+        <input id="setNewPeer" placeholder="name, e.g. pro" size="18" aria-label="New peer model">
+        <button class="btn small" onclick="settingsPart('add','peer',$('#setNewPeer').value)">Add peer</button></div>
+      <div class="setRow"><span class="setKind">MCP users</span><span id="setUsers" class="setChips"></span>
+        <input id="setNewUser" placeholder="user name" size="18" aria-label="New MCP user">
+        <button class="btn small" onclick="settingsPart('add','mcp_user',$('#setNewUser').value)">Add user</button></div>
+      <div class="setToken hide" id="setToken"></div>
+    </div>
+    <div id="ixSettings" class="ixHost"></div>
+  </section>
+
   <section id="tab-services" class="hide">
     <div class="toolbar" style="margin-bottom:14px">
       <b style="font-size:15px">Services &amp; configuration</b>
@@ -1160,6 +1198,64 @@ $('#asForm').addEventListener('input',e=>asChanged(e.target));
 $('#asForm').addEventListener('change',e=>asChanged(e.target));
 $('#tab-assistant').addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();if(!$('#asSaveApply').disabled)asSave(true);}});
 
+/* ---------- Settings: the configurator (INIx) ----------
+   The form is drawn by /models/inix-editor.js from the description the server sends
+   (src/settings.cpp): this page only mounts it and manages the parts that repeat
+   (model profiles, peer models, MCP users), which change what the description holds. */
+let IX=null, IX_READY=null;
+function ixAssets(){
+  if(IX_READY)return IX_READY;
+  IX_READY=new Promise((ok,bad)=>{
+    const l=document.createElement('link');l.rel='stylesheet';l.href='/models/inix-editor.css';document.head.appendChild(l);
+    const sc=document.createElement('script');sc.src='/models/inix-editor.js';
+    sc.onload=()=>ok();sc.onerror=()=>{IX_READY=null;bad(new Error('the editor could not be loaded'));};document.head.appendChild(sc);});
+  return IX_READY;
+}
+async function loadSettings(remount){
+  try{
+    const st=await api('/models/api/settings');   // also asks for the login when needed
+    drawParts(st);
+    await ixAssets();
+    if(IX&&remount){IX.destroy();IX=null;}
+    if(!IX)IX=InixEditor.mount($('#ixSettings'),{base:'/models/api/settings',
+      onSaved:()=>{$('#setRestart').classList.remove('hide');}});
+  }catch(e){if(e.message!=='login required')toast(e.message,true);}
+}
+function drawParts(st){
+  const chips=(host,kind,names)=>{host.replaceChildren(...(names.length?names:[null]).map(n=>{
+    if(n===null){const e=document.createElement('span');e.className='muted small';e.textContent='none';return e;}
+    const c=document.createElement('span');c.className='setChip';c.append(n);
+    const b=document.createElement('button');b.type='button';b.textContent='✕';b.title='Remove '+n;b.setAttribute('aria-label','Remove '+n);
+    b.onclick=()=>settingsPart('remove',kind,n);c.append(b);return c;}));};
+  const ids=st.sections.map(x=>x.id);
+  chips($('#setProfiles'),'profile',ids.filter(i=>i.startsWith('MODEL_')).map(i=>i.slice(6)));
+  chips($('#setPeers'),'peer',ids.filter(i=>i.startsWith('REMOTE_MODEL_')).map(i=>i.slice(13)));
+  chips($('#setUsers'),'mcp_user',st.params.filter(q=>q.key.startsWith('MCP_USER.')).map(q=>q.key.slice(9)));
+}
+async function settingsPart(action,kind,name){
+  name=(name||'').trim();
+  const what={profile:'model profile',peer:'peer model',mcp_user:'MCP user'}[kind];
+  if(!name){toast('Give the '+what+' a name',true);return;}
+  if(IX&&IX.dirty()){toast('Save or discard the changes in the form first',true);return;}
+  if(action==='remove'&&!confirm('Remove the '+what+' '+name+' and everything set for it?'))return;
+  try{
+    const r=await api('/models/api/settings/part',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,kind,name})});
+    ['#setNewProfile','#setNewPeer','#setNewUser'].forEach(i=>$(i).value='');
+    const box=$('#setToken');box.classList.add('hide');box.replaceChildren();
+    if(r.token){const c=document.createElement('code');c.textContent=r.token;
+      box.append('Token of '+name+', shown this once. Copy it now: ',c);box.classList.remove('hide');}
+    $('#setRestart').classList.remove('hide');
+    toast(action==='add'?'Added '+name:'Removed '+name);
+    await loadSettings(true);
+  }catch(e){toast(e.message,true);}
+}
+async function settingsRestart(){
+  if(IX&&IX.dirty()&&!confirm('The form has changes that are not saved. Restart anyway?'))return;
+  if(!confirm('Restart easyai-server now? A reply being written is cut off.'))return;
+  try{await api('/models/api/services/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'easyai-server',action:'restart'})});
+    $('#setRestart').classList.add('hide');toast('Restarting…');}catch(e){toast(e.message,true);}
+}
+
 /* ---------- tabs / boot ---------- */
 function switchTab(t){$$('nav.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));
   $$('main > section').forEach(s=>s.classList.toggle('hide',s.id!=='tab-'+t));
@@ -1168,6 +1264,7 @@ function switchTab(t){$$('nav.tabs button').forEach(b=>b.classList.toggle('activ
   if(t==='downloads')pollDl();
   if(t==='status')loadStatus(); else clearTimeout(STATUS_TIMER);
   if(t==='assistant')loadAssistant(); else clearTimeout(AS_TIMER);
+  if(t==='settings')loadSettings();
   if(t==='services'){loadServices();loadConfig();} else clearTimeout(SVC_TIMER);}
 $$('nav.tabs button').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
 $('#statusAuto').addEventListener('change',()=>{if($('#statusAuto').checked)loadStatus();else clearTimeout(STATUS_TIMER);});

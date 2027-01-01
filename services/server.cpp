@@ -56,7 +56,9 @@
 #include "webui_bundle.js.hpp"
 #include "webui_bundle.css.hpp"
 #include "webui_loading.html.hpp"
-#include "webui_models.html.hpp"   // the sober MODELS dashboard, served at /models
+#include "webui_models.html.hpp"
+#include "easyai/settings.hpp"     // the one description of easyai.ini (src/settings.cpp)
+#include "inix/Editor.h"           // third_party/INIx: the configurator's requests   // the sober MODELS dashboard, served at /models
 #endif
 
 // Brand asset — the AI Box favicon, served at /favicon[.ico|.svg]. Kept
@@ -3156,6 +3158,10 @@ static void handle_chat_stream(ServerCtx & ctx,
                 {"prompt_ms",    prompt_ms},
                 {"predicted_n",  predicted_n},
                 {"predicted_ms", predicted_ms},
+                // speculation (llama-server's names): draft tokens proposed
+                // and how many of them the model accepted; 0 without it
+                {"draft_n",          std::max(0, perf_after.n_drafted        - perf_before.n_drafted)},
+                {"draft_n_accepted", std::max(0, perf_after.n_draft_accepted - perf_before.n_draft_accepted)},
                 {"cache_n",      perf_before.n_ctx_used},
                 {"ctx_used",     n_ctx_used},
                 {"n_ctx",        n_ctx_total},
@@ -4020,8 +4026,8 @@ static bool set_model_symlink(const std::string & link_path, const std::string &
         "  override_kv    --override-kv <k=t:v>     Override GGUF metadata (repeatable).\n"
         "\n"
         "[ENGINE]  speculative decoding\n"
-        "  spec_type         --spec-type <type>      none|draft-mtp|draft-simple|draft-eagle3|ngram-*.\n"
-        "  spec_draft_n_max  --spec-draft-n-max <n>  Max draft tokens/step (default 16 when on).\n"
+        "  spec_type         --spec-type <type>      auto|none|draft-mtp|draft-simple (auto: MTP when the model has the head).\n"
+        "  spec_draft_n_max  --spec-draft-n-max <n>  Max draft tokens/step (default 3 when on).\n"
         "  spec_draft_model  --draft-model <path>    Draft GGUF (shared vocab with target).\n"
         "\n"
         "[ENGINE]  chat template & reasoning\n"
@@ -4175,7 +4181,7 @@ struct ServerArgs {
     // trained model (DeepSeek V3, MimoVL, etc.); other models will
     // refuse to load or run autoregressive anyway.
     std::string spec_type;             // empty → leave Engine default ("none")
-    int         spec_draft_n_max = 0;  // 0 → leave Engine default (16)
+    int         spec_draft_n_max = 0;  // 0 → leave llama.cpp's default (3)
     std::string spec_draft_model;      // GGUF path for draft-simple / eagle3
 
     // Chat-template override (--chat-template-file). Empty = use the
@@ -5382,6 +5388,9 @@ static ordered_json endpoint_directory(const ServerCtx & ctx, const ServerArgs &
     add("Models API",        "POST", "/models/api/assistant/ask",     ui_auth, "ask the assistant in writing: the answer is spoken and returned {text}");
     add("Models API",        "GET",  "/models/api/config",      ui_auth, "the INI file (server + assistant sections) as text");
     add("Models API",        "POST", "/models/api/config",      ui_auth, "save the INI file {text}: checked, previous copy kept; restart to apply");
+    add("Models API",        "GET",  "/models/api/settings",    ui_auth, "the configurator: description of every INI key + values (also /text, /history)");
+    add("Models API",        "PUT",  "/models/api/settings",    ui_auth, "checked changes {changes: {key: {from, to}}, dry_run}: all or nothing");
+    add("Models API",        "POST", "/models/api/settings/part", ui_auth, "add | remove a profile, a peer or an MCP user {action, kind, name}");
     return e;
 }
 
@@ -5485,6 +5494,31 @@ static std::string find_tool(std::initializer_list<const char *> paths) {
 static std::string systemctl_bin()  { return find_tool({"/usr/bin/systemctl", "/bin/systemctl"}); }
 static std::string journalctl_bin() { return find_tool({"/usr/bin/journalctl", "/bin/journalctl"}); }
 
+// The systemctl calls for one action, in order. A start or restart that
+// someone asked for is not a crash, but systemd counts every start against
+// the unit's StartLimitBurst (2 a minute): the third restart within a minute
+// left the unit failed ("start-limit-hit") with the dashboard gone and only
+// root able to bring it back. `reset-failed` puts that counter back to zero
+// and does nothing else to a healthy unit, so it goes first. The limit still
+// stops a crash loop: restarts systemd makes by itself are counted as before.
+static std::vector<std::vector<std::string>> action_commands(const std::string & sc, const std::string & name,
+                                                             const std::string & action) {
+    std::vector<std::vector<std::string>> cmds;
+    if (action == "start" || action == "restart") cmds.push_back({sc, "reset-failed", name + ".service"});
+    cmds.push_back({sc, action, name + ".service"});
+    return cmds;
+}
+// Runs them; the result is the last one's (a refused reset-failed must not
+// stop the action itself, which then behaves as it did before).
+static int run_action(const std::string & sc, const std::string & name, const std::string & action, std::string & err) {
+    int rc = 0;
+    for (const auto & cmd : action_commands(sc, name, action)) {
+        std::string out; err.clear();
+        rc = easyai::run_capture(cmd, "", out, err, kCmdTimeoutMs);
+    }
+    return rc;
+}
+
 static nlohmann::json service_status(const std::string & name) {
     nlohmann::json j;
     j["name"] = name; j["unit"] = name + ".service";
@@ -5555,6 +5589,83 @@ static bool write_config(const std::string & path, const std::string & text, std
 }
 
 }  // namespace admin
+
+// ============================================================================
+// Settings tab — the configurator (spec.md "Configurator — one description,
+// two editors"). Every key of easyai.ini is described once, in
+// src/settings.cpp, as an INIx schema; this block hands the page's requests
+// to INIx's editor, which checks every change against that description and
+// writes the file with its notes and order kept (previous versions in
+// .easyai.ini.history/ beside it). Nothing here knows any key.
+//
+//   GET|PUT /models/api/settings            schema + values / checked changes
+//   GET|PUT /models/api/settings/text       the raw file (secrets masked)
+//   GET     /models/api/settings/history[/ID]
+//   POST    /models/api/settings/part       {action: add|remove, kind: profile|peer|mcp_user, name}
+//   GET     /models/inix-editor.js|.css     the page side (INIx)
+//
+// The description depends on the file: one section per [MODEL_*] and
+// [REMOTE_MODEL_*] found, one secret per [MCP_USER] user. So the store is
+// rebuilt whenever those parts of the file change, by this page or by hand.
+// ============================================================================
+namespace settings_ui {
+
+const char * const kPrefix = "/models/api/settings";
+
+struct Store {
+    std::string path, sig;
+    std::unique_ptr<inix::Config> config;
+    std::unique_ptr<inix::Editor> editor;
+
+    static std::string sig_of(const easyai::settings::Found & f) {
+        std::string s;
+        for (const auto & n : f.profiles)  s += "P:" + n + "\n";
+        for (const auto & n : f.peers)     s += "R:" + n + "\n";
+        for (const auto & n : f.mcp_users) s += "U:" + n + "\n";
+        return s;
+    }
+    static bool read(const std::string & path, std::string & text) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return false;
+        text.assign(std::istreambuf_iterator<char>(in), {});
+        return true;
+    }
+    // With admin::config_mu held. False + err when the file cannot be read.
+    bool ready(std::string & err, bool force = false) {
+        std::string text;
+        if (!read(path, text)) { err = "cannot read " + path; return false; }
+        const std::string now = sig_of(easyai::settings::scan(text));
+        if (config && !force && now == sig) return true;
+        auto c = std::make_unique<inix::Config>(easyai::settings::schema(text), path);
+        std::vector<inix::Problem> problems;
+        if (!c->load(problems)) { err = "cannot read " + path; return false; }
+        editor.reset();
+        config = std::move(c);
+        editor = std::make_unique<inix::Editor>(*config, kPrefix);
+        sig = now;
+        return true;
+    }
+};
+
+inix::Request request_of(const httplib::Request & req) {
+    inix::Request r;
+    r.method = req.method; r.path = req.path; r.body = req.body; r.peer = req.remote_addr;
+    for (const auto & kv : req.params) r.query[kv.first] = kv.second;
+    for (const auto & kv : req.headers) {
+        std::string n = kv.first;
+        for (auto & c : n) c = (char) std::tolower((unsigned char) c);
+        r.headers[n] = kv.second;
+    }
+    return r;
+}
+
+void answer(const inix::Response & a, httplib::Response & res) {
+    res.status = a.status;
+    for (const auto & kv : a.headers) res.set_header(kv.first, kv.second);
+    res.set_content(a.body, a.type);
+}
+
+}  // namespace settings_ui
 
 // ============================================================================
 // The built-in voice assistant ([ASSISTANT]; spec.md "easyai-assistant —
@@ -9353,15 +9464,15 @@ int main(int argc, char ** argv) {
             // ourselves: answer first, then let systemd take us down and bring us back
             std::thread([sc, name, action] {
                 std::this_thread::sleep_for(std::chrono::milliseconds(admin::kSelfRestartDelayMs));
-                std::string out, err;
-                easyai::run_capture({sc, action, name + ".service"}, "", out, err, admin::kCmdTimeoutMs);
+                std::string err;
+                admin::run_action(sc, name, action, err);
             }).detach();
             nlohmann::json j; j["ok"] = true; j["note"] = "easyai-server: " + action + " requested — this page reconnects when it is back";
             res.set_content(j.dump(), "application/json");
             return;
         }
-        std::string out, err;
-        const int rc = easyai::run_capture({sc, action, name + ".service"}, "", out, err, admin::kCmdTimeoutMs);
+        std::string err;
+        const int rc = admin::run_action(sc, name, action, err);
         if (rc != 0) {
             res.status = 500;
             res.set_content(error_json("systemctl " + action + " " + name + " failed: " + (err.empty() ? "exit " + std::to_string(rc) : err)
@@ -9402,6 +9513,53 @@ int main(int argc, char ** argv) {
         nlohmann::json j; j["ok"] = true; j["bytes"] = text.size(); j["backup"] = backup; j["path"] = ctx_ref.config_path;
         res.set_content(j.dump(), "application/json");
     });
+
+    // ---- Settings tab: the configurator (settings_ui above) ----
+    static settings_ui::Store settings_store;
+    settings_store.path = ctx_ref.config_path;
+    auto settings_any = [&](const httplib::Request & req, httplib::Response & res) {
+        if (!models_require_auth(ctx_ref, req, res)) return;
+        std::lock_guard<std::mutex> cfg_lk(admin::config_mu);
+        std::string err;
+        if (!settings_store.ready(err)) { res.status = 500; res.set_content(error_json(err, "server_error"), "application/json"); return; }
+        // INIx replaces the file by a new one of mode 0600. Keep the mode the
+        // installer gave it (root and the service group can both write it).
+        struct stat before {};
+        const bool had = ::stat(ctx_ref.config_path.c_str(), &before) == 0;
+        settings_ui::answer(settings_store.editor->answer(settings_ui::request_of(req)), res);
+        struct stat after {};
+        if (had && req.method != "GET" && ::stat(ctx_ref.config_path.c_str(), &after) == 0 &&
+            (after.st_mode & 0777) != (before.st_mode & 0777))
+            ::chmod(ctx_ref.config_path.c_str(), before.st_mode & 0777);
+        if (req.method == "PUT" && res.status == 200)
+            std::fprintf(stderr, "[easyai-server] config: %s changed from the Settings page (%s)\n",
+                         ctx_ref.config_path.c_str(), req.path.c_str());
+    };
+    svr.Get(R"(/models/api/settings(/.*)?)", settings_any);
+    svr.Put(R"(/models/api/settings(/.*)?)", settings_any);
+    svr.Post("/models/api/settings/part", [&](const httplib::Request & req, httplib::Response & res) {
+        if (!models_require_auth(ctx_ref, req, res)) return;
+        std::string action, kind, name;
+        try {
+            auto j = nlohmann::json::parse(req.body);
+            action = j.value("action", ""); kind = j.value("kind", ""); name = j.value("name", "");
+        } catch (...) { res.status = 400; res.set_content(error_json("body must be {action, kind, name}"), "application/json"); return; }
+        if (action != "add" && action != "remove") { res.status = 400; res.set_content(error_json("action must be add or remove"), "application/json"); return; }
+        std::lock_guard<std::mutex> cfg_lk(admin::config_mu);
+        std::string text, err, backup;
+        if (!settings_ui::Store::read(ctx_ref.config_path, text)) { res.status = 500; res.set_content(error_json("cannot read " + ctx_ref.config_path, "server_error"), "application/json"); return; }
+        const bool ok = action == "add" ? easyai::settings::add(text, kind, name, err) : easyai::settings::remove(text, kind, name, err);
+        if (!ok) { res.status = 422; res.set_content(error_json(err), "application/json"); return; }
+        if (!admin::write_config(ctx_ref.config_path, text, err, backup)) { res.status = 500; res.set_content(error_json(err, "server_error"), "application/json"); return; }
+        std::fprintf(stderr, "[easyai-server] config: %s %s %s from the Settings page\n", action.c_str(), kind.c_str(), name.c_str());
+        settings_store.ready(err, /*force=*/true);
+        nlohmann::json j; j["ok"] = true; j["section"] = easyai::settings::section_of(kind, name);
+        // a new MCP user's token is shown this once; afterwards it is a secret like the others
+        if (action == "add" && kind == "mcp_user") j["token"] = inix::Document::parse(text).get("MCP_USER." + name);
+        res.set_content(j.dump(), "application/json");
+    });
+    svr.Get("/models/inix-editor.js",  [](const httplib::Request &, httplib::Response & res) { settings_ui::answer(inix::Editor::script(), res); });
+    svr.Get("/models/inix-editor.css", [](const httplib::Request &, httplib::Response & res) { settings_ui::answer(inix::Editor::style(), res); });
 
     // ---- Assistant tab: the built-in voice assistant (spec.md rule 14) ----
     // Same auth as the other /models/api/* routes. Runtime actions never

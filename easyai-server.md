@@ -31,6 +31,36 @@ Every CLI flag `easyai-server` accepts has a matching INI entry. The
 systemd unit's `ExecStart` is intentionally short — operators tweak
 this file and restart, not the unit.
 
+### Two ways to change it without a text editor
+
+Both are drawn from one description of the file
+(`src/settings.cpp`, an [INIx](https://github.com/solariun/INIx) schema):
+every key with its type, limits, allowed values and what each one means,
+default and explanation. A key added there appears in both.
+
+| Where | How |
+| --- | --- |
+| Browser | `/models` → **Settings**. One control per key, grouped by section, with the explanation beside it. A key with a fixed set of values offers only those. Model profiles, peer models and MCP users are added and removed in the panel at the top. **Save** writes the file; **Restart now** applies it. |
+| Terminal | `easyai-config` — the same, full screen. Run it as a user who may write the file: `sudo -u easyai easyai-config`. |
+| Scripts | `easyai-config check` (every problem with its line; exit 1 on errors) · `list [SECTION]` · `get KEY` · `set KEY=VALUE …` (all of them or none) · `explain KEY` · `add\|remove profile\|peer\|mcp_user NAME` · `schema` (JSON). Keys are written `SECTION.key`, e.g. `ENGINE.context`. `--config FILE` picks another file. |
+
+Keys in the full-screen configurator: arrows and Tab move, Enter changes
+the focused key, `/` searches every section, `d` puts a key back to its
+default, `u` undoes one change, `D` discards all, `s` reviews and saves,
+`a` adds a profile, a peer or an MCP user, `p` shows the problems found in
+the file, `?` lists every key, `q` leaves (asking first when changes
+wait).
+
+What both guarantee: a wrong value is refused with a sentence and nothing
+is written; several changes are written together or not at all; the notes
+and the order of the file stay; the earlier version is kept in
+`.easyai.ini.history/` beside the file; a secret (passwords, keys, MCP
+tokens) is never shown, only "set" or "not set". The server reads the
+file when it starts, so a change needs a restart.
+
+The text editor of the **Services** tab is still there for notes and for
+keys the description does not know.
+
 ### File location
 
 | Path | Notes |
@@ -159,8 +189,8 @@ Model loading and inference tunables.
 | `flash_attn` | bool | `-fa`, `--flash-attn` | `off` | Free perf on every backend that supports it. |
 | `mlock` | bool | `--mlock` | `off` | Pin model weights in RAM. Needs `LimitMEMLOCK=infinity` on the unit. |
 | `no_mmap` | bool | `--no-mmap` | `off` | Required with `mlock` for portability. |
-| `memory_mode` | enum | `--memory-mode` | `auto` | Where the weights live. `gpu` = everything in GPU memory (the historical path; `mlock`/`no_mmap`/`ngl` honoured). `paged` = a MoE model's routed experts stay in the mmap'd GGUF and are read from disk on demand, everything else (attention, shared experts, embeddings, KV) on the GPU; a dense model splits whole layers GPU/disk. `auto` = `paged` only when the tensors exceed RAM − max(4 GiB, RAM/16) (iGPU / CPU-only) or VRAM − max(512 MiB, VRAM/32) (discrete GPU). See [Models larger than memory](#models-larger-than-memory-memory_mode). |
-| `expert_cache` | string | `--expert-cache` | `auto` | GPU hot-expert cache for a paged MoE model (llama.cpp's MoE cache): `auto` (discrete GPU: the VRAM left after the dense weights, KV and compute buffers; iGPU / unified memory: off — the CPU computes the experts from the page cache, measured faster), `off`, or a size in MiB. |
+| `memory_mode` | enum | `--memory-mode` | `auto` | Where the weights live. `gpu` = everything in GPU memory (the historical path; `mlock`/`no_mmap`/`ngl` honoured). `paged` = a MoE model's routed experts stay in the mmap'd GGUF and are read from disk on demand, everything else (attention, shared experts, embeddings, KV) on the GPU; a dense model splits whole layers GPU/disk. `auto` = `paged` only when the tensors exceed RAM − max(4 GiB, RAM/16) (iGPU / CPU-only) or VRAM − max(512 MiB, VRAM/32) (discrete GPU). **An integrated GPU with memory of its own** (a BIOS setting; e.g. 16 GiB on a 680M; known on Linux with amdgpu): `auto` adds that memory and counts only half of what RAM can spare, so a model that fits there loads whole by itself — measured 11 → 27 tok/s (2026-12-31). See [Models larger than memory](#models-larger-than-memory-memory_mode). |
+| `expert_cache` | string | `--expert-cache` | `auto` | GPU hot-expert cache for a paged MoE model (llama.cpp's MoE cache): `auto` (discrete GPU: the VRAM left after the dense weights, KV and compute buffers; iGPU / unified memory: off — the CPU computes the experts from the page cache, measured faster; **integrated GPU with memory of its own: what is free of that memory, and off when that would hold less than a third of the experts** — Qwen4 35B on 16 GiB went from 7.6–9.0 to 12 (cold) and 17–18 tok/s (warm) with 56 % of its experts cached, and *below* no cache with 14 %, 2026-12-31), `off`, or a size in MiB. A large `context` takes the same GPU memory: 524288 tokens leave too little for a cache on 16 GiB. |
 | `no_expert_prefetch` | bool | `--no-expert-prefetch` | `off` | Paged mode: no read-ahead of routed experts (removes the per-layer routing hook). |
 | `no_kv_offload` | bool | `-nkvo`, `--no-kv-offload` | `off` | Keep KV cache on CPU even with GPU layers. |
 | `kv_unified` | bool | `--kv-unified` | `off` | Single unified KV buffer across sequences. |
@@ -171,8 +201,8 @@ Model loading and inference tunables.
 | `cache_type_v` | enum | `-ctv`, `--cache-type-v` | `f16` | Same options as K. Quantising V saves a lot of VRAM. |
 | `numa` | string | `--numa` | (none) | Llama-server compat. |
 | `override_kv` | list | `--override-kv` (repeat) | (empty) | GGUF metadata overrides. Comma-separated list of `key=type:value` triples (e.g. `tokenizer.ggml.eos_token_id=int:151645`). On the CLI, repeat `--override-kv` per entry; in INI, comma-separate. |
-| `spec_type` | enum | `--spec-type` | `none` | Speculative decoding backend. `none` (off), `draft-mtp` (MTP heads embedded in the main model — requires MTP-trained model), `draft-simple` (classic standalone draft model — requires `--draft-model PATH`), `draft-eagle3` (Eagle3 draft model), `ngram-simple` / `ngram-map-k` / `ngram-map-k4v` / `ngram-mod` / `ngram-cache` (self-speculative via n-grams). Unknown strings are recorded in `Engine::last_error()` and leave speculation off. |
-| `spec_draft_n_max` | int | `--spec-draft-n-max` | (llama.cpp default: 16) | Max draft tokens per speculation step. Typical for MTP: `6`. Set to `0` to defer to llama.cpp's default; ignored when `spec_type=none`. |
+| `spec_type` | enum | `--spec-type` | `none` | Speculative decoding backend. `none` (off), `auto` (MTP when the model's file has the head, off when it has not), `draft-mtp` (MTP heads embedded in the main model; a model without them runs as `none`), `draft-simple` (classic standalone draft model — requires `--draft-model PATH`), `draft-eagle3` (Eagle3 draft model), `ngram-simple` / `ngram-map-k` / `ngram-map-k4v` / `ngram-mod` / `ngram-cache` (self-speculative via n-grams). **Only `draft-mtp` and `draft-simple` are connected in this version; the others run as `none`** (see "Speculative decoding" in section 8). Unknown strings are recorded in `Engine::last_error()` and leave speculation off. |
+| `spec_draft_n_max` | int | `--spec-draft-n-max` | (llama.cpp default: 3) | Max draft tokens per speculation step. Measured with `2`; `4` was slower. Set to `0` to defer to llama.cpp's default; ignored when `spec_type=none`. |
 | `spec_draft_model` | path | `--draft-model` | (empty) | GGUF path for the standalone draft model (`draft-simple` / `draft-eagle3`). Must share vocabulary with the target model. Ignored when `spec_type` is `none`, `draft-mtp`, or `ngram-*`. |
 | `chat_template_file` | path | `--chat-template-file` | (empty → embedded) | Override the chat template embedded in the GGUF with a Jinja file on disk. Mirrors `llama-server --chat-template-file`. The file is read once at load. Useful for shipping a tuned Qwen3 thinking template (e.g. `qwen3-think.jinja`) without rebuilding the GGUF. Read errors abort startup. |
 | `reasoning_format` | enum | `--reasoning-format` | `auto` | How to extract reasoning content: `none` (leave `<think>` inline), `auto` (default; currently behaves like `deepseek`), `deepseek` (extract `<think>…</think>` into `message.reasoning_content`, including during streaming — the Qwen3 / R1 default), `deepseek-legacy` (extract into `reasoning_content` for sync, leave inline for streaming — old behaviour). Unknown names fall back to `none`. |
@@ -998,10 +1028,16 @@ requires the session cookie when `webui_password` is set):
 | POST | `/models/api/download` | `{repo, filename?}` → start a download (best quant if omitted; whole shard set for a sharded pick). |
 | GET | `/models/api/download/status` · POST `/models/api/download/cancel` | Progress / cancel of the single active download. |
 | GET | `/models/api/services` | `{manager: systemd|none, services:[{name, state, sub, enabled, since, pid}], config:{path, exists, writable}}`. |
-| POST | `/models/api/services/action` | `{name: easyai-server, action: start|stop|restart}` → `systemctl` as the service user (polkit rule); 400 with the known units for another name; the server's own stop/restart answers first, then goes down. 501 without systemd. |
+| POST | `/models/api/services/action` | `{name: easyai-server, action: start|stop|restart}` → `systemctl` as the service user (polkit rule); 400 with the known units for another name; the server's own stop/restart answers first, then goes down. A start or restart runs `systemctl reset-failed` first, so it is not counted against the unit's two starts a minute (three restarts within a minute used to stop the service; the limit still stops a crash loop). 501 without systemd. |
 | GET | `/models/api/services/log?name=&lines=` | `journalctl -u <unit> -n <lines>` → `{lines:[…]}` (≤ 500). |
 | GET | `/models/api/config` | `{path, exists, writable, text, bytes, mtime}` — the INI as text. |
 | POST | `/models/api/config` | `{text}` (≤ 1 MiB) → every line must be a comment, `[section]` or `key = value` (400 with the line number); previous content → `<ini>.prev`, atomic replace; `{ok, bytes, backup}`. Restart to apply. |
+| GET | `/models/api/settings` | The configurator: the description of every key (type, limits, options with their meaning, default, explanation) and the values now. Secrets come as set / not set only. |
+| PUT | `/models/api/settings` | `{changes: {"SECTION.key": {from?: "old", to: "new"}, …}}` → all written or none; 422 with a sentence per bad value; 409 when a key no longer holds its `from`. Previous file → `.easyai.ini.history/`. Restart to apply. |
+| GET | `/models/api/settings/browse?key=&path=` | For the file picker of a path key: the names of the folders and files in `path` that the service user can list (names only, never contents). |
+| GET | `/models/api/settings/text` · `/models/api/settings/history` | The file as text with secrets masked · the earlier versions. |
+| POST | `/models/api/settings/part` | `{action: add\|remove, kind: profile\|peer\|mcp_user, name}` → adds or removes `[MODEL_<name>]`, `[REMOTE_MODEL_<name>]` or a user of `[MCP_USER]`; `{ok, section, token?}` — a new MCP user's token is in this answer and nowhere afterwards. 422 with the reason for a bad or existing name. |
+| GET | `/models/inix-editor.js` · `/models/inix-editor.css` | INIx's page editor, as built into the server. |
 | GET | `/models/api/assistant/status` | `{status: {state, running, since, mic, speaker, backend, wake_model, voice, tools, level_db, floor_db, speech, last_heard…, last_question…, last_answer…, n_wakes, n_questions, n_answers, n_errors, last_error}, enabled, log: [last 60 lines]}` — light, polled every 2 s. |
 | GET | `/models/api/assistant/options` | `{config, options: [{key, flag, type, default, choices, min, max, group, help}], devices: [{id, name, card, capture, playback, is_default}], voices: {engine, fallback, kokoro, list: [{id, lang, gender, grade, available}], current_pt, current_en}, wake_models: [{name, path, size_bytes}], ini: {path, writable}, self_endpoint}`; `api_key` is `""` or the mask `••••`. |
 | GET | `/models/api/assistant/devices` | `{devices: […]}` — refresh of the device list; nothing is opened. |
@@ -1082,7 +1118,7 @@ on disk. Three tiers serve them:
 |------|-------|------------|
 | disk — the GGUF, mmap'd | every routed expert | kernel page faults + easyai read-ahead |
 | RAM page cache | recently read experts | the kernel; easyai reads ahead what is about to be used |
-| GPU hot-expert cache | experts used in generation (LRU) | llama.cpp's MoE cache, sized by `expert_cache` — discrete GPUs; off by default on an iGPU |
+| GPU hot-expert cache | experts used in generation (LRU) | llama.cpp's MoE cache, sized by `expert_cache` — discrete GPUs and integrated GPUs with memory of their own; off by default on a plain iGPU |
 
 ```ini
 [ENGINE]
@@ -1107,6 +1143,14 @@ changed.
   CPU-only box, VRAM − max(512 MiB, VRAM/32) on a discrete card. If the
   weights fit but the full-GPU load still fails (a long context's KV
   cache), it retries once as `paged`.
+- An integrated GPU with memory of its own (the BIOS gives it a fixed
+  share, outside what Linux counts as RAM): the budget is that memory
+  less 1/32, plus half of the plain RAM budget. A 32 GB machine with
+  16 GiB given to the GPU: 20.9 GiB instead of 10.9. The log line says
+  "… fit in 20.9 GiB of GPU memory (16.0 GiB of its own, 5.4 GiB shared
+  with the system)". Read from
+  `/sys/bus/pci/devices/<id>/mem_info_vram_total` (amdgpu); elsewhere the
+  plain rule stays.
 - `paged` with a MoE: experts in the mmap'd file (zero copy, never
   pinned), everything else and the KV cache on the GPU (`ngl = 99`),
   CPU repacking off, prompt ubatch raised to 2048. With a dense model:
@@ -1119,6 +1163,18 @@ changed.
   would copy experts into the same RAM the page cache needs, and on
   ai-pro the CPU path generated 14 tok/s against 8.9 (2 GiB cache) and
   9.5 (8 GiB). On a discrete GPU `auto` gives the leftover VRAM to it.
+- On an integrated GPU with memory of its own, `auto` gives the cache
+  what is free of that memory after the rest of the model, the
+  conversation memory and the compute buffers — unless that would hold
+  less than a third of the experts, where a cache measured slower than
+  none. Measured on a 680M with 16 GiB (Qwen4 35B, 18.7 GiB of experts):
+  10.5 GiB cache at `context = 32768` → 12 tok/s cold, 17–18 warm
+  (7.6–9.0 without); 9.1 GiB at 131072 → 8.4 / 15.6; 2.7 GiB at 524288 →
+  5.9–7.3, which is why that case now gets no cache (7.2 / 8.0 / 9.2
+  measured with the rule). On llama.cpp `6ea86e8` (2026-12-31) the same
+  10.5 GiB cache gave 11.4 cold and 14.1–16.6 warm. A cache the driver refuses is dropped and the model loads
+  without it. Nemotron 30B ran once with a 5.6 GiB cache and the GPU
+  reset; `auto` gives that model no cache today (spec.md, "Open").
 - Speed is set by the disk and by how much of the active experts fit in
   RAM + GPU cache. Prompts stream the uncached experts once per 2048-token
   ubatch. The first load reads the whole file once (llama.cpp maps with
@@ -1173,27 +1229,54 @@ panel as `↻ Retry N/max`.
 
 ### Speculative decoding (`--spec-type` / `--spec-draft-n-max`)
 
-Off by default. Set `--spec-type` to enable; the most useful path is
-**MTP** (`--spec-type draft-mtp`), which uses Multi-Token Prediction
-heads baked into the main model — no separate draft model file,
-zero extra VRAM for a draft. Typical speedup with `--spec-draft-n-max
-6` on an MTP-trained model: 1.5-2× tok/s in the decode phase, more on
-small-batch single-user latency.
+Off by default. Set `--spec-type` to enable. **MTP**
+(`--spec-type draft-mtp`, or `auto`) uses the Multi-Token Prediction
+head trained into the main model — no separate draft model file. The
+head proposes the next tokens, the model checks them in one batch, and
+the answer is the same as without it. Whether it is faster depends on
+where the model computes (measurements below): llama.cpp reports 1.5–2×
+when the whole model is on the GPU; on a paged model it measured slower.
 
 ```bash
-# MTP (recommended when the model supports it)
+# MTP whenever the loaded model has the head, nothing otherwise
 easyai-server -m /models/deepseek-v3.gguf \
-  --spec-type draft-mtp --spec-draft-n-max 6
+  --spec-type auto --spec-draft-n-max 2
 
-# Self-speculative via n-grams (no extra model, no MTP heads needed)
-easyai-server -m /models/qwen3-7b.gguf --spec-type ngram-cache
 ```
 
-**Caveat — MTP requires an MTP-trained model.** DeepSeek V3 / V3.2,
-MimoVL, and a handful of others ship with the MTP heads in the GGUF.
-Pass `--spec-type draft-mtp` against a model without them and llama.cpp
-will refuse to load (or fall back to autoregressive silently — check
-the startup banner).
+**State as of 2026-12-31** (measured, spec.md "Speed on a small GPU with
+its own memory"):
+
+- Only `draft-mtp` and `draft-simple` are connected to the decode loop.
+  `draft-eagle3` and every `ngram-*` name are accepted and run as `none`;
+  the start-up log says "not yet wired … running autoregressive".
+- `draft-mtp` was repaired on 2026-12-31. Before, the second request
+  failed with "common_speculative_process failed feeding prompt" (the
+  draft memory was not cleared with the conversation memory) and the
+  server reported no generated tokens on that path. Now: any number of
+  requests, real `timings`, plus `draft_n` / `draft_n_accepted` in the
+  `timings` block and one journal line per answer
+  ("speculative: N draft tokens, M accepted"). The draft context shares
+  the model's compute buffers (no second 2.5 GiB on Qwen4 35B) unless the
+  GPU expert cache is on, which needs them.
+- **It is not a gain on a paged model.** Qwen4 35B Coder on a Radeon
+  680M, experts paged: 9.1 / 8.9 / 11.9 tok/s with MTP (2 tokens per
+  step, 45–65 % accepted) against 12.1 / 18.5 / 17.1 without; 4 tokens
+  per step was slower still, and without the expert cache 6.9–7.0
+  against 7.6–9.0. The experts are computed on the CPU one token at a
+  time, so checking three tokens costs about three times one. MTP with
+  the whole model on the GPU was not measured here (no model with the
+  head fits this GPU).
+- An earlier note in this file said the first MTP request ran at "about
+  14 tok/s". That number was wrong: the timings of that path counted
+  generation as prompt time.
+
+**`auto` and models without the head.** DeepSeek V3 / V3.2, MimoVL,
+Qwen 3.5 / 3.6 / 4 and Nemotron 3.5 ship with the MTP head in the GGUF
+(`<arch>.nextn_predict_layers`). `spec_type = auto` reads that key and
+turns MTP on only when it is there; `draft-mtp` on a model without it
+logs "this model has no MTP head — running without speculation" and
+loads normally (it used to fail the load).
 
 **Classic standalone-draft mode** is now supported: pass
 `--spec-type draft-simple --draft-model /path/to/small.gguf`. The

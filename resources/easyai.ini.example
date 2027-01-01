@@ -263,6 +263,11 @@
 ;   auto  — default. A model that fits loads whole (the `gpu` path); one
 ;           whose weights exceed RAM minus a reserve (max(4 GiB, RAM/16))
 ;           is paged; a full-GPU load that fails is retried once paged.
+;           An integrated GPU with memory of its own (a fixed share set
+;           in the BIOS; known on Linux with amdgpu) counts with that
+;           memory plus half of the spare RAM: a model that fits there
+;           loads whole (measured 11 -> 27 tok/s, Gemma 4 26B on a 680M
+;           with 16 GiB).
 ;   gpu   — everything in GPU memory; mlock / no_mmap / ngl honoured.
 ;   paged — a MoE model's routed experts stay in the mmap'd GGUF and are
 ;           read from disk on demand (attention, shared experts and the KV
@@ -275,6 +280,12 @@
 ;   auto — the VRAM left after weights / KV / compute on a discrete GPU;
 ;          OFF on an iGPU / unified memory (measured slower there: the
 ;          cache takes RAM from the page cache and every miss is a copy).
+;          An integrated GPU with memory of its own: what is free of
+;          that memory, and off when that would hold less than a third
+;          of the experts (a small cache measured slower than none).
+;          Qwen4 35B on 16 GiB: 7.6-9.0 -> 12 cold / 17-18 warm tok/s.
+;          The conversation memory comes out of the same GPU memory:
+;          context = 524288 leaves too little for a cache there.
 ;   off  — no cache.   <MiB> — exactly that much.
 ; Also --expert-cache.
 ;expert_cache     = auto
@@ -320,16 +331,27 @@
 
 ; ---------- speculative decoding ----------
 
-; Backend. `none` (off; default), `draft-mtp` (MTP-trained
-; models only — DeepSeek V3, MimoVL, Qwen3.5/3.6), `draft-simple`,
-; `draft-eagle3`, `ngram-simple` / `ngram-map-k` /
-; `ngram-map-k4v` / `ngram-mod` / `ngram-cache`. Typical decode
-; speedup with MTP: 1.5-2x tok/s. No second model loaded.
+; Backend. `none` (off; default), `auto` (MTP when the model's file has
+; the head, off when it has not — one setting for every model the server
+; loads or swaps to), `draft-mtp` (the head trained into the model:
+; DeepSeek V3, MimoVL, Qwen3.5/3.6, Qwen4, Nemotron 3.5; a model without
+; it runs as none), `draft-simple` (a second model).
+; The other names are accepted and do nothing in this version (the log
+; says "not yet wired … running autoregressive"): `draft-eagle3`,
+; `ngram-simple` / `ngram-map-k` / `ngram-map-k4v` / `ngram-mod` /
+; `ngram-cache`.
+; MTP is not faster everywhere. It pays when the whole model computes on
+; the GPU, where checking three tokens costs little more than one. On a
+; paged model the experts are computed one token at a time, and it
+; measured SLOWER (Qwen4 35B on a Radeon 680M, 2026-12-31: 9 tok/s with
+; it, 12 to 18 without). See spec.md "Speed on a small GPU…".
 ;spec_type        = none
 
-; Max draft tokens per speculation step. Typical for MTP: 6.
-; Default 16. Ignored when spec_type = none.
-;spec_draft_n_max = 6
+; Max draft tokens per speculation step. llama.cpp's default is 3; the
+; measured runs used 2 (4 was slower). On a model with a recurrent state
+; (Qwen4, Nemotron) it is also the number of steps that can be taken back.
+; Ignored when spec_type = none.
+;spec_draft_n_max = 2
 
 ; Path to a separate GGUF draft model for draft-simple / draft-eagle3.
 ; The draft model must share the same vocabulary as the main model.

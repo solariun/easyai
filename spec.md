@@ -384,6 +384,622 @@ self-gate on their flags:
   extracts it (logged as "recovered … from malformed output"). Nothing leaks
   into `content`, in the stream or in the final message.
 
+## Configurator — one description, two editors (AUTHORITATIVE — 2026-12-31)
+
+Asked by Gustavo (2026-12-31): a configuration system built on INIx where
+every section and every key has a UI element to set it, with its
+explanation, and where a key of a restricted type offers only what is
+allowed, each choice explained; the same thing as a web page and as a
+terminal tool built on Graphicx; "qualquer alteração deve ser dada a ambos
+os meios" — a change must reach both.
+
+- **One description.** `easyai::settings::schema(ini_text)`
+  (`include/easyai/settings.hpp`, `src/settings.cpp`) returns an
+  `inix::Schema` (INIx, `third_party/INIx`, a submodule like Graphicx) with
+  every key of `easyai.ini`: type, limits, the allowed values and what each
+  one means, default, unit, what a lower and a higher value do, whether the
+  key is advanced, and a plain explanation. Nothing else describes a key:
+  both editors, `easyai-config explain` and `easyai-config schema` (JSON)
+  are drawn from it. A key added there appears in both editors with the
+  same rules.
+- **The server still reads the file its own way** (`kFlags()` in
+  `services/server.cpp`, `Assistant::options()`). The description does not
+  replace that table; a test keeps the two together (see "Proven").
+- **Sections that repeat are described per file.** `[SERVER]`, `[ENGINE]`,
+  `[STT]`, `[TTS]`, `[ASSISTANT]` exist once and are always described. For
+  each `[MODEL_<pattern>]` and `[REMOTE_MODEL_<name>]` found in the text a
+  section is added, and for each user of `[MCP_USER]` one secret. That is
+  why `schema()` takes the text. `settings::scan()` lists those parts,
+  `settings::add()` / `remove()` create and delete them on the text
+  (`kind` = `profile`, `peer`, `mcp_user`), keeping the notes of the
+  neighbouring sections.
+- **Rules of the description** (written at the top of `src/settings.cpp`):
+  - an empty value means "not set": the server's setters skip it. "The
+    model's own" and "from the preset" are therefore an empty default;
+  - a `[MODEL_<pattern>]` profile takes every `[ENGINE]` key, each with an
+    empty default: empty there means "as in `[ENGINE]`";
+  - no `inix::Size` and no `inix::Duration`: the server's setters read
+    plain numbers, so "8MB" would be read as 8. Bytes and seconds are
+    whole numbers with a unit shown beside them;
+  - secrets (`SERVER.models_password`, `SERVER.api_key`,
+    `ASSISTANT.api_key`, the MCP tokens, a peer's key) are `inix::Secret`:
+    an editor is told only "set" or "not set", never the value;
+  - rules across keys are part of the description: the TLS certificate and
+    its key go together; `spec_draft_model` shows only for the two
+    speculation types that use it.
+- **Web: `/models` → Settings.** The dashboard mounts INIx's own page
+  editor (`InixEditor.mount`, served at `/models/inix-editor.js` and
+  `.css` from the copy embedded in the server) on
+  `/models/api/settings`. The route hands the request to
+  `inix::Editor::answer` under the dashboard's login
+  (`models_require_auth`) and the configuration lock
+  (`admin::config_mu`). `GET` returns the description and the values,
+  `PUT` changes values (all of them or none; 422 with a sentence per bad
+  value, 409 when the file changed since it was read), `/text` shows the
+  file with secrets masked, `/history` the earlier versions.
+  `POST /models/api/settings/part {action: add|remove, kind, name}` adds
+  or removes a profile, a peer or an MCP user; the token of a new MCP user
+  is returned once, in that answer. After a save the page offers
+  "Restart now": the server reads the file when it starts.
+- **Terminal: `easyai-config`.** With no command it opens the full-screen
+  configurator (`services/easyai_config_tui.cpp`, Graphicx). With a command
+  it works in scripts: `check`, `list [SECTION]`, `get KEY`,
+  `set KEY=VALUE…` (all or none), `explain KEY`,
+  `add|remove profile|peer|mcp_user NAME`, `schema`. `--config FILE`
+  (default `/etc/easyai/easyai.ini`, or `$EASYAI_CONFIG`).
+  The full-screen configurator, all of it drawn from the description (no
+  key or section name is written in its code):
+  - sections on the left under their group headings, the keys of the
+    section in the middle under their sub-headings, the explanation of the
+    focused key at the right from 128 columns and below otherwise; it
+    works from 80x24 and follows a resize;
+  - a control per type: a switch flips in place; a choice opens a list of
+    only the allowed options, each with what it means (and "not set" where
+    the default is empty); a number is edited in place, steps by its step
+    and stays in its range; text, path and host get a line editor checked
+    while typing; a secret is typed masked and shows only "set" or "not
+    set";
+  - the explanation shows the help text, the value now, what is allowed,
+    what lower and higher do, every option with its meaning, the default,
+    when the change applies and the line in the file;
+  - every pending change is checked with all the others
+    (`inix::Config::check`), the message stands under the key, and saving
+    is refused while one stands;
+  - saving goes through a review ("Label: old → new", a secret as "a new
+    secret" or "removed"), then says how to restart the server;
+  - search across all sections (`/`), reset a key to its default (`d`),
+    undo one change (`u`), discard all (`D`), problems of the file with
+    their lines on entry (`p`), help (`?`), mouse;
+  - add and remove a model profile, a peer and an MCP user (refused while
+    changes wait, as on the page); the token of a new MCP user is shown
+    once;
+  - a file this user may not write opens read-only, says so and names the
+    command to use; a change made to the file by someone else is noticed
+    while the configurator is open;
+  - `easyai_config::Tui` (`services/easyai_config_tui.hpp`) is the
+    configurator on a `gfx::ui::App` the caller owns: `run_tui()` gives it
+    a real terminal, the test a `TestScreen`.
+- **Who owns the file after a save.** INIx replaces the file by a new one
+  (rename), mode 0600 when it holds a secret, owned by whoever saved, and
+  keeps the earlier one in a folder of mode 0700. The installer's file is
+  `root:<service group>`, writable by the group. So: the server puts the
+  file's mode back after a save from the page; `easyai-config` gives the
+  file back its owner and group (root can) or its group (a member can),
+  and lets the history folder be used by exactly who may write the file.
+  Nobody gets to read more than the file itself shows.
+- **Both write through `inix::Config`**: the file keeps its notes and its
+  order, a change is refused whole when one value is wrong, and the
+  previous file is kept in `.easyai.ini.history/` beside it.
+- **The text editor of the Services tab stays** (`GET|POST
+  /models/api/config`): it is the only way to write a key the description
+  does not know, and to edit notes.
+
+### Decisions
+
+- **INIx's editor, not a second one.** INIx ships the page editor and the
+  HTTP answers for it; the dashboard supplies only the frame, the colours
+  (`--ix-*` variables mapped to the dashboard's) and the panel for the
+  repeating parts, which INIx does not model.
+- **The description is code, not a file.** It is compiled into the server
+  and into `easyai-config`, so the two cannot disagree with the binary
+  they came with. `[ASSISTANT]` is generated from `Assistant::options()`.
+- **Unknown keys are warnings, not errors.** A file with a key the
+  description does not know still loads and saves; the key is reported
+  with its line ("There is no setting called …").
+- **Restart, not live apply.** The configurator writes the file. Applying
+  without a restart exists only where it existed before (the Assistant
+  tab, the model hot-swap).
+
+### Proven
+
+- `tests/test_settings.cpp` (`ctest -R settings`, 1181 checks): the
+  description passes INIx's own self-check; every key has a label and an
+  explanation; every INI key of `kFlags()` is described and nothing is
+  described in `[SERVER]`, `[ENGINE]`, `[STT]`, `[TTS]` that `kFlags()`
+  does not read; every `[ENGINE]` key exists in a profile and may be
+  empty; every `[ASSISTANT]` option is described with the same default;
+  `resources/easyai.ini.example` with every example line switched on loads
+  with no error and no unknown key; a bad value, a value outside the list,
+  a number out of range and a certificate without its key are refused and
+  the file is left alone; a good change is written with the notes kept;
+  secrets are masked in the shown text and untouched in the file; adding
+  and removing a profile, a peer and an MCP user round-trips.
+- On a copy of the installed file of `ai`: `easyai-config check` reports 0
+  errors and 1 warning, a real mistake in that file
+  (`[MODEL_Qwen3.6] reasoning = off`: `reasoning` is a `[SERVER]` key, the
+  server ignores it in a profile).
+- The routes, on a test server (build of this change, port 8099): no login
+  → 401; state → 283 keys, secrets reported only as set / not set; a value
+  outside the list and a number out of range → 422 with a sentence; a
+  stale read → 409; a good change → written in place with a history file;
+  add profile, add MCP user (token once), bad name → 422.
+- `tests/test_config_tui.cpp` (`ctest -R config_tui`, 129 checks) drives
+  the full-screen configurator with keys on Graphicx's test screen, on a
+  copy of the reference file: a switch flipped, a choice picked, a number
+  out of range refused, a save stopped by the certificate rule, a save
+  through the review (file changed, notes kept, earlier version kept), a
+  refused change leaving the file alone; also stepping, discard, masked
+  secrets, add and remove of a profile and an MCP user, problems on entry,
+  read-only, mouse, the advanced fold, a `when` condition, resize, an
+  outside edit, owner, group and mode after a save, and a run of 6000
+  random keys, clicks and sizes. The same test passed under
+  AddressSanitizer and UBSan. The real binary was driven in a
+  pseudo-terminal (keys, a mouse click, a resize, Ctrl+C): it drew, asked
+  before leaving and restored the terminal.
+- The settings used for the speed measurements of 2026-12-31 on the
+  installed server were written with `easyai-config set` and
+  `easyai-config add profile`.
+
+### Open
+
+- The Settings page has not been looked at in a browser, on a computer or
+  on a phone: there was no browser to reach it from. Only its requests
+  were exercised.
+- A switch or a choice whose default is empty ("as in `[ENGINE]`") needs a
+  visible "not set" entry in the web editor; INIx's editor has to offer
+  it.
+- `easyai-config` works on the file, so it has to be run by a user who
+  may write it (`sudo -u easyai easyai-config`). A mode that talks to a
+  running server's `/models/api/settings` is not built.
+- The full-screen configurator was not used by a person at a real
+  terminal, and its colours were never seen: the checks read the screen as
+  text.
+- To fix in INIx rather than around it: `writeFile` does not keep owner
+  and group; the history folder is always 0700 and a failed history write
+  is silent; an empty secret passes a minimum length (`length(16,512)`),
+  so the configurator refuses to remove such a secret itself; `replaceText`
+  refuses a file that already has an error, which blocks add and remove
+  until the error is fixed.
+- The description: `[ASSISTANT]` and `[MCP_USER]` keys are not marked
+  "applies at restart"; a profile key shows "(not set)" where "as in
+  Engine" would read better; the options of `[ASSISTANT]` choices have no
+  meanings (they come from `Assistant::options()`, which has none).
+
+## Speed on a small GPU with its own memory — measured 2026-12-31
+
+Asked by Gustavo (2026-12-31): a deep look at what to add or change for
+speed, with 20 tokens per second of generation as the goal. It records
+what was measured first, what follows from it, what was then built
+("Built from it" below: `auto` uses the GPU's own memory, the expert cache
+sizes itself from it, MTP repaired, `spec_type = auto`), and what is still
+open.
+
+**The machine** (`ai`): Ryzen 9 6900HX, Radeon 680M through Vulkan (RADV),
+32 GB of memory of which the BIOS gives 16 GiB to the GPU as its own
+(`mem_info_vram_total`), leaving 14.9 GiB to Linux; the GPU can borrow
+11 GiB more from that (GTT). One NVMe, no swap.
+
+**How it was measured.** Installed server (commit `20253cd`), the same two
+questions every time (a Python function with tests; 200 words on B-trees),
+streamed, speed taken from the server's own `timings`
+(`predicted_n / predicted_ms`). `context = 32768` for the comparisons.
+Settings were changed with `easyai-config` on a copy, saved through the
+dashboard, the server restarted, and the original file put back at the end
+(checked byte for byte).
+
+| Model (file size) | How it was loaded | Generation | Prompt (about 4 000 tokens) |
+|---|---|---|---|
+| Gemma 4 26B-A4B, unsloth UD-Q4_K_M (15.8 GiB) | paged — what `memory_mode = auto` picked before this change | 11.2 tok/s | 23–41 s |
+| same | `memory_mode = gpu` (16.4 GiB GPU + 1.7 GiB borrowed) | 16.2 tok/s | 39 s |
+| Gemma 4 26B-A4B, Google QAT q4_0 (13.4 GiB) | `memory_mode = gpu`, all of it in the GPU's own 16 GiB | **28.3 tok/s** | 10–13 s |
+| Nemotron 3.5 Lightning 30B-A3B (23.5 GiB) | paged (context 524288, earlier run) | 3.5 tok/s | 237 s for 9 031 tokens |
+| same | `memory_mode = gpu` (16.4 GiB GPU + 7.3 GiB borrowed) | 4.8 tok/s | 50 s |
+| Qwen4 35B-A3B Coder (33.6 GiB) | paged — before this change | 9.0 and 7.6 tok/s | 75 s |
+| same | paged + `expert_cache = 12000` (11.7 GiB of hot experts in the GPU) | 10.7, then **19.2 tok/s** | 82 s, then 31 s |
+| same | paged + `spec_type = draft-mtp`, `spec_draft_n_max = 2` | not known (see below) | not known |
+| Nemotron 3.5 Super VL 120B-A12B (80.9 GiB) | paged | 5.3 tok/s; "hello" took 459 s | — |
+
+Notes on the table:
+- The QAT row was measured on a test server built from this change (same
+  engine code), with the installed server holding no model, because the
+  file could not be put into the models folder without root.
+- The second Qwen4 run with the expert cache repeated the first question,
+  so its experts were already in the cache: 19.2 is the warm case, 10.7 the
+  cold one. A long conversation sits between the two.
+- With MTP the server reported no generation timings. This row first said
+  "about 14 tok/s": **that was wrong.** It took the reported prompt time
+  (131 s) as real, but on that path the timings counted every checking
+  batch as prompt. The request took 218 s for 1 216 tokens; with the usual
+  75 s of prompt that is about 8.5 tok/s — no gain. The repaired path,
+  measured properly, is in "Built from it".
+
+### What follows
+
+1. **A model that fits whole in the GPU's own memory is the fast path**:
+   28.3 tok/s, 2.5 times the paged speed of the same model, and the prompt
+   three times faster. Today `auto` never takes it on this machine:
+   `plan_memory()` (`src/paging.cpp`) treats an integrated GPU as sharing
+   the 14.9 GiB of Linux and compares the weights with 10.9 GiB, although
+   the device reports 27.6 GiB and 16 GiB of it are the GPU's own. To
+   change: count the GPU's own memory in `auto`. **Done.**
+2. **The GPU cache of hot experts helps on this machine**, where `auto`
+   turns it off ("unified memory: the CPU computes the experts from the
+   page cache"). That rule was measured on `ai-pro` (890M), where the cache
+   takes memory from the page cache. Here the 16 GiB are the GPU's own and
+   are otherwise empty in paged mode (4.7 GiB used). To change: size the
+   cache from the GPU's own memory when there is some. **Done.**
+3. **The prompt is evaluated from zero on every request and on every
+   retry** — confirmed in the code (`Engine::replace_history()` →
+   `clear_history()` → `llama_memory_clear`) and in every measurement
+   ("0 cached"; 23 to 131 s before the first token). The system text and
+   the tool list are about 3 700 tokens of it. Reuse needs: the time of day
+   out of the system message (`src/preamble.cpp` writes it with seconds),
+   the session block on every turn or on none, a token-by-token comparison
+   instead of the slice by position in `Engine::generate()`, and for the
+   hybrid models (Qwen4, Nemotron), whose recurrent state cannot be cut
+   back, a saved state at the end of the fixed part
+   (`llama_state_seq_get_data` / `set_data`).
+4. **MTP is broken** (its speed could not be read — see the note under
+   the table). Second request: "common_speculative_process failed feeding
+   prompt" — the draft context is not cleared when the conversation memory
+   is. Also: no generation timings on that path, and a model without the
+   head fails to load under a global `draft-mtp`. To fix before it is
+   offered: clear both, report timings, and an `auto` value that uses MTP
+   only when the model has the head. **Done — see "Built from it".**
+5. **`spec_type = ngram-cache`, as shipped in the installed file, does
+   nothing**: the engine logs "not yet wired … running autoregressive" at
+   every load. Only `draft-mtp` and `draft-simple` are connected. The
+   configurator now says so at each option.
+6. **A `[MODEL_<pattern>]` profile is applied only to the start model.**
+   `POST /models/api/run` reloads the engine with the settings of the
+   model the server started with. A per-model `memory_mode`, `spec_type`
+   or sampling therefore does not follow a hot-swap. To change: apply the
+   matching profile on a swap.
+7. **`rope_freq_scale = 4` with `rope_scaling = yarn`** in the installed
+   `[ENGINE]` reaches llama.cpp as `freq_scale = 4`, where an N times
+   longer context is 1/N (llama.cpp's own `--rope-scale N` stores 1/N).
+   The log shows "n_ctx_train adjusted to 32768". It applies to Qwen4 and
+   Gemma 4, not to the Nemotrons (no RoPE). Effect on answers not
+   measured.
+8. **Thinking is most of the time on Gemma 4.** With
+   `reasoning_effort = max` its B-tree answer of 200 words costs 1 000 to
+   1 400 generated tokens and the Python function about 2 500; Qwen4 Coder
+   answers the B-tree question in 430 to 500.
+9. **Nemotron 3.5 on this GPU is slow whatever the memory mode** (3.5
+   paged, 4.8 whole in GPU memory with no disk wait at all). The disk was
+   not its limit. Cause not looked for.
+
+### Built from it (2026-12-31, second pass)
+
+Gustavo chose the order: MTP first, then `auto` and the GPU. He also asked
+for an `auto` value of `spec_type` that turns MTP on when the model has it.
+
+**1. `memory_mode = auto` counts the GPU's own memory**
+(`paging::plan_memory`, `paging::gpu_own_memory`, `Engine::Impl::plan_memory`).
+An integrated GPU can have memory the firmware gave it (the BIOS "UMA
+frame buffer" size). It is outside what Linux counts as RAM and nothing
+else can use it. Linux with the amdgpu driver tells its size and use in
+`/sys/bus/pci/devices/<id>/mem_info_vram_total` and `_used`; the PCI id
+comes from ggml's device properties. The budget for the weights is then
+
+    own memory − overhead (1/32, at least 512 MiB)
+    + half of what the plain rule gives (RAM − reserve)
+
+never more than the device reports in all, and never less than the plain
+unified-memory budget. On `ai`: 15.5 + 5.4 = 20.9 GiB instead of 10.9.
+Decided: only *half* of the spare RAM, because that part is borrowed from
+the page cache, the conversation memory and the system on a machine with
+no swap. The 23.5 GiB Nemotron therefore stays paged (measured whole in
+GPU memory in the first pass: 7.3 GiB borrowed, 4.8 tok/s, no gain worth
+the risk). Where the size is not known (other drivers, other systems) the
+planner works as before.
+
+**2. The expert cache sizes itself from that memory**
+(`paging::own_memory_expert_cache_bytes`). With `expert_cache = auto`, a
+paged model on such a GPU gets: free own memory − what the rest of the
+model, the conversation memory and the compute buffers take (dry run) −
+1 GiB, capped at the size of the experts. **A cache that would hold less
+than a third of the experts stays off** — measured below: a small cache is
+slower than none. The reason is written to the log and `/health`
+("… would hold less than a third of the experts — a smaller context
+leaves more"). A cache the driver refuses (Nemotron: 11.4 GiB asked for
+4.3 GiB in one buffer) is dropped and the model loads without it; it is
+*not* retried smaller, for the same reason.
+
+**3. MTP repaired** (`src/engine.cpp`).
+- The draft memory is cleared wherever the conversation memory is
+  (`Impl::clear_memory()`: new request, reset, the retries, the
+  roll-back), and `generate()` first brings the draft side to the model's
+  position — trims what a finished answer left, or clears both when it is
+  behind. This was the "failed feeding prompt" of the second request.
+- The draft context is created as llama.cpp's own helper does
+  (`ctx_other` = the model's context, `n_ctx` = the model's real size): it
+  computes in the model's compute buffers. Qwen4 35B paged: 4.8 GiB of GPU
+  memory with MTP, as without. With the expert cache on, the cache borrows
+  those buffers and the draft context keeps its own; the automatic cache
+  size leaves room for them (10.5 → 7.9 GiB).
+- Timings are counted by the engine (`perf_prompt_n`, `perf_gen_n`,
+  `perf_prompt_ms`, `perf_gen_ms`): the prompt in `generate()`, a token in
+  `emit_piece()`, the time around the generation. `llama_perf_context`
+  counts every batch of more than one token as prompt, so the path
+  reported 0 generated tokens. `timings` now also carries `draft_n` and
+  `draft_n_accepted`, and the journal one line per answer.
+- A draft is never longer than the model can take back (`n_rs_seq`), and
+  a failed take-back stops the answer with an error instead of leaving
+  rejected tokens in the memory.
+- `draft-mtp` on a model without the head loads and runs without
+  speculation (it failed the load).
+
+**4. `spec_type = auto`**: `scan_gguf` reads `<arch>.nextn_predict_layers`;
+`auto` turns MTP on when it is above zero, before the contexts are
+created (the model's context needs its roll-back snapshots from the
+start). In both configurators with its explanation.
+
+#### Measured with the installed build of this change
+
+Same method and questions as above, `context = 32768` unless said, three
+requests where three numbers are given (the B-tree question twice, then
+the Python one). Only the keys named were changed.
+
+| Model | Setting | What the engine chose | Generation | Prompt |
+|---|---|---|---|---|
+| Gemma 4 26B QAT q4_0 (13.4 GiB) | nothing (`auto`) | whole in GPU memory | **27.1 / 26.6 tok/s** (was 11) | 11 / 10 s |
+| Gemma 4 26B UD-Q4_K_M (15.8 GiB) | nothing (`auto`) | whole in GPU memory, 1.7 GiB borrowed | 15.4 / 15.4 (was 11.2) | 34 s |
+| Qwen4 35B Coder (33.6 GiB) | nothing (`auto`) | paged, 10.5 GiB cache (56 % of the experts) | 12.1 / **18.5 / 17.1** (was 9.0 / 7.6) | 75 / 32 / 21 s |
+| same | `context = 131072` | paged, 9.1 GiB cache (49 %) | 8.4 / 15.6 | 76 / 39 s |
+| same | `context = 524288` (the installed value) | paged, 2.7 GiB cache (14 %) | 5.9 / 7.3 — **below no cache** | 83 / 64 s |
+| same, with the one-third rule (second install, same day) | `context = 524288` | paged, **no cache** (the rule) | 7.2 / 8.0 / 9.2 | 75 / 70 / 71 s |
+| same | `spec_type = auto`, 2 tokens per step | MTP on, 7.9 GiB cache | 9.1 / 8.9 / 11.9; 62 / 45 / 65 % accepted | 79 / 57 / 56 s |
+| same | `spec_type = auto`, 4 tokens per step | MTP on, 7.9 GiB cache | 5.8 / 9.2 / 10.2; 33 / 31 / 49 % accepted | 83 / 57 / 55 s |
+| same | `spec_type = auto`, 2 per step, `expert_cache = off` | MTP on, no cache | 6.9 / 7.0 / 9.7; 51 / 48 / 67 % accepted | 79 / 69 / 75 s |
+| Nemotron 3.5 Lightning 30B (23.5 GiB) | nothing (`auto`) | paged; the 11.4 GiB cache was refused by the driver, loaded without | 3.6 / 3.7 (as before) | 99 / 101 s |
+| same | `expert_cache = 5700` | paged, 5.6 GiB cache (26 %) | 436 characters after 173 s, then **GPU reset and the server aborted** | — |
+
+What the numbers say:
+
+- **`auto` now does the right thing alone** for the three cases that were
+  measured by hand in the first pass: Gemma QAT 27 tok/s, Gemma UD 15,
+  Qwen4 12 cold and 17–18 once its experts are in the cache.
+- **MTP works and is not a gain on a paged model.** Every MTP row is
+  slower than the row without it, with or without the cache. The experts
+  are computed on the CPU, one token after the other, so checking three
+  tokens costs about three times one, and a third to a half of the
+  proposals are thrown away. MTP on a model that is whole on the GPU was
+  not measured: no model here has both the head and a size that fits.
+  `auto` still means "the model has the head", as asked; whether it should
+  also require the model to be whole on the GPU is **open, to be decided
+  by Gustavo**.
+- **A small cache is worse than none.** 14 % of the experts: 5.9–7.3 tok/s
+  against 7.6–9.0 without a cache. Hence the one-third rule, which was
+  written after these runs: with it, the 524288 row gets no cache.
+  **Measured on the installed server after a second install** (the row
+  marked so in the table): the load says "GPU expert cache off (what is
+  left of the GPU's own memory would hold less than a third of the
+  experts — a smaller context leaves more)" and the same model gives
+  7.2 / 8.0 / 9.2 tok/s where the small cache gave 5.9 / 7.3. That is
+  the no-cache speed again, not the 12–18 a context of 32768 allows.
+- **A large context costs speed on this GPU even when it is not used**:
+  the conversation memory of 524288 tokens takes about 7 GiB of the GPU's
+  own 16, which is the cache's memory. 131072 still leaves a useful cache.
+- **Nemotron 30B and the expert cache**: once with a cache, once a GPU
+  reset (`ggml_vulkan: device lost`, then
+  `GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert)` in
+  `llama-moe-cache.cpp`). One occurrence; not repeated on purpose. The
+  kernel log showed no reset in any Qwen4 or Gemma run. With `auto` this
+  model gets no cache today only because the driver refuses the
+  allocation.
+
+### Moved to llama.cpp `6ea86e8` (2026-12-31, third pass)
+
+Gustavo, 2026-12-31, after Mistral 5 Nano failed on the pin of 2026-12-19:
+"Atualizar o easyai todo — passo o easyai para o llama.cpp mais recente,
+torno a medir todos os modelos".
+
+- **Port.** `llama_ref` moves from `6e57182` (2026-12-19) to
+  `6ea86e84164929ef675bc0dbbfaef131f9117427` (2026-12-31, tag `b13876`,
+  353 commits later). One call broke the build:
+  `common_get_device_memory_data` gained a `common_fit_loaded *`
+  parameter before the log level; easyai passes `nullptr`
+  (`Engine::Impl::plan_memory`, the dry run for the expert cache).
+  Nothing else needed a change; whisper.cpp stays at its pin and links
+  the newer ggml. Upstream additions not used yet: a host-RAM tier for
+  the expert cache (`moe_cache_host_size`), a mapped file for the K/V of
+  sparse attention layers (`kv_offload_dir`), BF16 activations, the MoE
+  cache's lookup on the GPU for Vulkan.
+- **Proof.** Build clean, ctest 11 of 11; the installed
+  `/usr/bin/easyai-server` is byte-identical to the build; every model
+  below loaded and answered through the installed server.
+
+Same questions and method as the table above (B-tree twice, then the
+Python one where three numbers are given); context 32768 unless said.
+
+| Model | Setting | What the engine chose | Generation | Before (pin 2026-12-19) | Prompt |
+|---|---|---|---|---|---|
+| Gemma 4 26B QAT q4_0 | `auto` | whole in GPU memory | 27.2 / 26.6 tok/s | 27.1 / 26.6 | 11 / 10 s |
+| Gemma 4 26B UD-Q4_K_M | `auto` | whole in GPU memory | 15.2 / 15.0 | 15.4 / 15.4 | 35 / 35 s |
+| Qwen4 35B Coder | `auto` | paged, 10.5 GiB cache | 11.4 / 14.6 / 14.5, repeated: 14.1 / 16.6 / 15.1 | 12.1 / 18.5 / 17.1 | 50 / 34 / 29 s, repeated 48 / 29 / 22 s |
+| same | `context = 524288` | paged, no cache (one-third rule) | 6.8 / 8.1 | 7.2 / 8.0 / 9.2 | 90 / 70 s |
+| same | `spec_type = auto`, 2 per step | MTP on, 8.0 GiB cache | 9.2 / 11.1 / 11.3; 46 / 49 / 73 % accepted | 9.1 / 8.9 / 11.9 | 63 / 49 / 50 s |
+| Mistral 5 Nano preview (unsloth UD-Q4_K_XL, 49.7 GiB) | `auto` | paged, no cache | 1 731 tokens of thinking at 2.4 tok/s, **no answer** when the 900 s limit cut it | 15 tokens, then GPU reset | 167 s |
+| Mistral 5 Nano Concise v2 (detectivevoke Q4_K_M, 49.4 GiB) | `auto` | paged, no cache | **2.3 / 2.5 tok/s, complete answers** (1 125 and 1 240 tokens) | — | 164 / 164 s |
+| same | `spec_type = auto`, 2 per step | MTP on (head in the file) | 1.9 / 2.0; 48 / 57 % accepted | — | 169 / 167 s |
+| same | `context = 524288` | paged, no cache | 1.9, complete answer (1 200 tokens) | — | 163 s |
+| Qwen4 35B UD-Q4_K_M (the start model) | `context = 524288` (the installed file as it is) | paged, no cache | 7.0 / 6.6 | — | 92 / 70 s |
+| Jumping Coder Agent Gemma 4 26B Q4_K_M (15.6 GiB) | `auto` | whole in GPU memory | 18.6 | — | 34 s |
+| Qwen3.8 Flash Next 177B Q4_K_M (111 GiB) | `auto` | paged, no cache | 1.1, complete answer (397 tokens) | — | 415 s |
+| Nemotron 3.5 Super VL 120B UD-Q4_K_XL (80.9 GiB) | `auto` | paged, no cache | about 0.4 (195 tokens of thinking in the 487 s left of the 900 s limit), **no answer** | — | 413 s |
+
+What the numbers say:
+
+- **Nothing got faster or slower by a clear margin** for Gemma and for
+  Qwen4 without a cache. Qwen4 with the cache: see "Open".
+- **What the installed file gives today**: the start model with
+  `context = 524288` runs at about 7 tok/s with 70–90 s before the first
+  token. The same family at `context = 32768` gets the GPU cache and
+  11–17 tok/s. The context is Gustavo's setting, still to be decided.
+- **The two largest models answer, slowly**: seven minutes to read the
+  4 000-token system prompt (about 10 tok/s), then 1.1 tok/s for the
+  177B and 0.4 for the 120B. One run each, cold; the "—" in the last
+  column means there is no run of this kind on the old pin to compare.
+- **Mistral 5 Nano runs now.** On the old pin it stalled after 191 tokens
+  at `context = 524288` (one `sched_graph_realloc` every 25 s, cause never
+  found) and reset the GPU after 15 tokens at 32768. On the new pin
+  neither happened in five runs (one preview, four Concise), and the
+  kernel log shows no GPU reset. Which upstream commit fixed it was not
+  looked for.
+- **It is slow here**: about 2.4 tok/s and 164 s before the first token
+  (the 4 000-token system prompt at 24 tok/s). A 200-word answer takes
+  about eleven minutes. The model has 6.7 B active parameters per token
+  against Qwen4's 3 B, its experts (44.6 GiB) are three times the RAM,
+  and the one-third rule leaves it without a GPU cache.
+- **Concise against the preview** (Gustavo's pick, 2026-12-31: "delete
+  that preview and try" the Concise link): the preview thought for more
+  than 1 731 tokens without reaching an answer; Concise answered in
+  1 125–1 240 tokens, thinking included. Same speed per token. One
+  question, so not a quality comparison.
+- **MTP is slower on this model too** (1.9–2.0 against 2.3–2.5), as on
+  Qwen4: the experts are computed on the CPU one token after the other.
+  `spec_type = auto` turned it on by itself, because the Concise file
+  has the head (`nemochonk.nextn_predict_layers`); unsloth's preview file
+  ships the head as a separate GGUF, which easyai does not load.
+- The preview was deleted the same day at Gustavo's request; Nemotron 3.5
+  Lightning 30B was deleted before that to make room. The dashboard's
+  95 % disk guard refused both downloads, so they went to the home folder
+  and were moved by hand. The disk is at 98 %.
+
+### 2027-01-01 — context 262144 on the box, and what the context costs
+
+Gustavo: 32768 is too little, use 256K. The installed file on `ai` now
+has `context = 262144` (was 524288), everything else as it was. Measured
+on the start model (Qwen4 35B UD-Q4_K_M, paged, llama.cpp `6ea86e8`,
+the B-tree question twice, `reasoning_effort = max`):
+
+| `context` | GPU expert cache | Generation (tok/s) | Prompt (4 103 tokens) | GPU's own memory used |
+|---|---|---|---|---|
+| 524288 | off (rule) | 7.0 / 6.6 | 92 / 70 s | — |
+| **262144** (installed now) | off (rule: 5.1 GiB would be 26 % of the experts) | 6.5 / 7.9 | 91 / 71 s | 9.7 of 16 GiB |
+| 262144 | 5.1 GiB, forced with `expert_cache = 5200` | 7.6 / 8.0 | 72 / 52 s | 14.8 of 16 GiB |
+| 131072 | 8.2 GiB (automatic) | 10.0 / 10.3 | 51 / 39 s | 15.8 of 16 GiB |
+
+(32768 on the Coder file of the same family: 11.4 cold, 14–17 warm, above.)
+
+- **Going from 524288 to 262144 alone changes nothing**: the cache stays
+  off in both, and the speed is the same.
+- **The context is paid in GPU memory**: the conversation memory takes
+  3.3 GiB at 262144 and 1.7 GiB at 131072, and the work buffers grow with
+  it. What is left decides the cache, and the cache decides the speed.
+- **A 26 % cache is not a loss**: about 19 s less before the first token
+  in both runs, generation equal or a little better. The one-third rule
+  was set between a measured loss at 14 % and a measured gain at 41 %;
+  this puts a point at 26 %. Two questions, one model: not changed yet.
+- The third question (Python) thought for the whole 900 s without an
+  answer at 262144 with `reasoning_effort = max`; not a speed number.
+- No GPU reset in any of these runs.
+
+### 2027-01-01 — a restart asked for in the dashboard no longer counts against the start limit
+
+**What was wrong.** The unit allows two starts a minute
+(`StartLimitBurst=2`, `StartLimitIntervalSec=60`) so a crash loop stops.
+systemd counts a `systemctl restart` as a start too. The third restart
+within a minute through `/models/api/services/action` ended in
+`start-limit-hit`: the unit failed, the dashboard gone with it, and only
+root could start it again. It happened on 2026-12-31 (three restarts in
+49 s by a measurement script; server down for four minutes).
+
+**Rule.** Before a `start` or `restart` that someone asked for, the
+server runs `systemctl reset-failed easyai-server.service`, which sets
+the start counter back to zero and does nothing else to a healthy unit.
+Then the action. A refused `reset-failed` does not stop the action.
+`stop` is unchanged. The unit keeps `StartLimitBurst=2`: restarts that
+systemd makes by itself after a crash are counted as before. The polkit
+rule the installer writes already allows the service user every verb on
+this one unit, so nothing changes there.
+
+**Where.** `admin::action_commands()` and `admin::run_action()` in
+`services/server.cpp`; a comment in the unit the installer writes.
+
+**Proven.** On this box's systemd (257), with a throwaway user unit
+carrying the same limits: three restarts in a row → the third fails with
+`start-limit-hit`; with `reset-failed` before each → six in a row, all
+active; then killed twice within a minute → failed, so the crash limit
+still works. `tests/test_installer.sh`: 123 checks (four new). `ctest`:
+11 of 11.
+
+**Proven on the installed server (2027-01-01, after install 9).** The
+install run printed that the service user may `reset-failed` its unit.
+Then four restarts through `/models/api/services/action` in 18 s: each
+one came back with a new process and the model loaded, the unit stayed
+`active`, no `start-limit-hit` in the journal. Before the fix the third
+failed.
+
+**Not tried.** The Restart button clicked by hand in a browser (same
+call), and a real crash loop on the installed unit (only on the
+throwaway unit).
+
+### Order of what is left (not decided)
+
+1. Prompt reuse (finding 3): 10 to 100 s before the first token on every
+   request, now the largest part of the wait.
+2. Profiles follow a hot-swap (finding 6).
+3. `context`, `reasoning_effort`, `spec_type = ngram-cache` and the RoPE
+   keys of the installed file: settings, to be decided by Gustavo.
+   `context = 524288` is the one with a measured cost.
+
+### Open
+
+- Whether `spec_type = auto` should stay off on a paged model (above).
+- Mistral 5 Nano: see "Moved to llama.cpp `6ea86e8`" above — it runs
+  now, at about 2 tok/s.
+- Whether the one-third rule for the GPU cache should become one quarter
+  (2027-01-01 below: a 26 % cache measured a little faster than none).
+- `rope_scaling = yarn`, `rope_freq_scale = 4` in the installed file:
+  Qwen4 is trained for 1 048 576 tokens, so no stretching is needed at
+  262 144; the log says "custom YaRN scaling detected … n_ctx_train
+  adjusted to 32768". Effect on answers not measured. Gustavo's setting.
+- Qwen4 35B Coder with the cache, warm, on the new llama.cpp: 14.5–16.6
+  tok/s in five runs against 17.1–18.5 in two runs on the old pin. Not
+  settled whether that is the pin or the spread between runs.
+- Nemotron 30B with an expert cache: GPU reset, once (above). Whether the
+  cache works at all for the `nemotron_h_moe` architecture is not known.
+- The expert pager logs "0 MoE layers … read-ahead idle" on every model
+  with this llama.cpp pin; not investigated (`EASYAI_PAGING_DEBUG=1`).
+- "llama_moe_cache: direct I/O … disabled after a failed read" appears at
+  every load with the expert cache on; the experts are then read through
+  the mmap. Not investigated.
+- Gemma 4 on its second tool hop: the stream delivered the model's
+  thinking as the answer while the log counted it as reasoning. Not fixed.
+- After a GPU reset the server fails every request until restarted (in
+  the run above it aborted and systemd restarted it). Not fixed.
+- Quality of the QAT q4_0 file against UD-Q4_K_M was not compared, only
+  speed.
+- The GPU's own memory is read only on Linux with amdgpu. Other drivers
+  and systems keep the old plan.
+
+### Download: a dropped connection no longer loses the file
+
+Found while fetching the QAT file through the dashboard: four attempts in
+a row stopped between 18 and 45 % with "Failure when receiving data from
+the peer", and each time the server deleted what had arrived.
+`ModelsEngine::download_worker()` now keeps the `.part` file and asks for
+the rest with a Range request; attempts that brought new bytes do not
+count, eight in a row without any end the download. A connection that
+delivers nothing for a minute is dropped and retried. The finished file
+must have the size HuggingFace lists.
+Proven: a 1.19 GB file with every attempt cut after 3 s
+(`EASYAI_DOWNLOAD_ATTEMPT_SECONDS=3`, a test switch): four cuts, finished,
+SHA-256 equal to HuggingFace's. The 14.4 GB QAT file then came down whole
+with the new build, SHA-256 equal.
+
 ## Reasoning-effort fallback ladder (AUTHORITATIVE — 2026-10-04)
 
 **Plain words.** The operator or the client asks for a thinking depth
@@ -1542,9 +2158,9 @@ flowchart LR
    in the arena the template produced, so `Engine::reasoning_format` keeps
    acting through `common_chat_templates_inputs::reasoning_format` at render
    time only.
-5. The installer defaults `llama_ref` to `6e57182938fdf4a0a201d12efadef3534b8bed4d`
-   (2026-12-19; was `fd55cb98…`, 2026-10-15 — see "2026-12-19 pin bump"
-   below) and `whisper_ref` to `0c7be696371069e0baa2515ed7aa08d5a5473aa6`
+5. The installer defaults `llama_ref` to `6ea86e84164929ef675bc0dbbfaef131f9117427`
+   (2026-12-31; was `6e57182…`, 2026-12-19, and `fd55cb98…`, 2026-10-15 —
+   see "2026-12-31 pin bump" and "2026-12-19 pin bump" below) and `whisper_ref` to `0c7be696371069e0baa2515ed7aa08d5a5473aa6`
    (2026-10-12). `--llama-ref <sha|tag|latest>` / `--whisper-ref …` override;
    `latest` means floating upstream main. A port to a newer llama.cpp
    updates both the code and these two defaults in the same commit.
@@ -1584,7 +2200,50 @@ model; the old string API had the same limit. Using the new
 `common_chat_session` (tokenised input, prefill echo) is a larger change
 left for a later port.
 
-**2026-12-19 `--latest`.** Gustavo, 2026-12-19: "add a code to make upgrade
+**2026-12-31 `--latest` removed, `--upgrade` is the one way to update.**
+Gustavo, 2026-12-31: "lets please drop the --latest and --upgrade must
+update the local repo and also all the submodules down the line and build
+it". Rules:
+1. `--upgrade` = `git fetch` + `git pull --ff-only` of the easyai checkout,
+   llama.cpp and whisper.cpp checked out at `llama_ref` / `whisper_ref` of
+   the pulled installer, then `git submodule sync --recursive` and
+   `git submodule update --init --recursive` in each checkout, then
+   configure, build, install. Nothing new in the code path: this is what
+   `--upgrade` already did; what changed is that it is the only way.
+2. "All the submodules down the line" is read as: every submodule, and the
+   submodules of a submodule, at **the commit the pulled checkout
+   records** — the versions easyai was built and tested with — not the tip
+   of each submodule's remote. (Reading by Claude; the other reading, tips
+   of the remotes, is what `--latest` did and what broke: see 4.) A
+   submodule that sits at a newer commit, as an earlier `--latest` left
+   it, goes back to the recorded one.
+3. `--latest` is refused: exit 2 and one line naming `--upgrade` and
+   `--llama-ref latest`. `do_latest`, the `submodule update --remote` step
+   and the `EASYAI_SUBMODULE_UPDATE=OFF` case are deleted; the installer
+   passes `-DEASYAI_SUBMODULE_UPDATE=ON` on every run, because the option
+   is cached and an earlier `--latest` left it `OFF`.
+4. Why: on 2026-12-31 the newest llama.cpp (`6ea86e8`, 353 commits after
+   the pin) did not build with easyai — `common_get_device_memory_data`
+   had gained a parameter. "Newest" therefore arrives as a pin bump plus
+   the code change in one easyai commit, and `--upgrade` delivers it.
+5. `--llama-ref <sha|tag|latest>` and `--whisper-ref` stay, for trying a
+   newer upstream by hand; a configure or build failure with `latest`
+   names them and says a run without them goes back to the pins.
+6. A new submodule version is taken the same way as a new llama.cpp: move
+   it in the easyai checkout (`git -C third_party/<name> pull`, or
+   `git submodule update --remote <path>`), build, test, commit the new
+   recorded commit.
+
+*Proof.* `tests/test_installer.sh` (119 checks pass) runs the real
+`fetch_repo` on temp repos: an upgrade pulls easyai and moves a submodule
+and that submodule's own submodule to the newly recorded commits; a
+submodule checked out one commit further returns to the recorded one;
+`--llama-ref latest` moves a pinned checkout to the tip and a pin moves it
+back; fresh clone + latest. Not run: a real `--upgrade` from GitHub with
+this installer (nothing is pushed yet).
+
+**2026-12-19 `--latest` (superseded 2026-12-31, above; kept as the record
+of what it did).** Gustavo, 2026-12-19: "add a code to make upgrade
 that update the submodule or the llama.cpp for always the latest". Rules:
 1. `--latest` is opt-in and implies `--upgrade`; the default stays pinned.
    It sets `llama_ref` and `whisper_ref` to `latest` (winning over
@@ -1611,6 +2270,13 @@ that update the submodule or the llama.cpp for always the latest". Rules:
 *Proof.* `tests/test_installer.sh` runs the real `fetch_repo` on temp
 repos: pinned → latest tip, latest → pin, submodule → remote tip with
 `--latest`, back to the recorded commit without it, fresh clone + latest.
+
+**2026-12-31 pin bump (Mistral 5 Nano).** `llama_ref` moves to `6ea86e8`
+(upstream master 2026-12-31); `whisper_ref` stays. One API change:
+`common_get_device_memory_data()` takes a `common_fit_loaded *` before the
+log level (`nullptr` in `Engine::Impl::plan_memory`). Reason, proof and
+the numbers of every model before and after: "Moved to llama.cpp
+`6ea86e8`" in the speed section above.
 
 **2026-12-19 pin bump (Qwen4).** Gustavo, 2026-12-19: Qwen4-35B-A3B
 (`general.architecture = qwen4exp`, split GGUF) failed on ai-pro with

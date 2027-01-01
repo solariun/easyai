@@ -942,11 +942,36 @@ struct Engine::Impl {
     common_speculative_ptr      spec;                  // null = no speculation
     llama_context             * ctx_dft       = nullptr; // owned (MTP + draft-simple)
     llama_model               * model_dft     = nullptr; // owned (draft-simple / eagle3 only)
+    bool                        spec_auto     = false;   // spec_type = auto: chosen per model in load()
     bool                        spec_mtp      = false;   // true iff spec is DRAFT_MTP
     bool                        spec_active   = false;   // true iff spec successfully initialised
-    // Per-generation stats (reset in chat_continue's outer loop).
+    // Per-generation stats (reset at the start of every generate()).
     uint64_t                    spec_drafted  = 0;
     uint64_t                    spec_accepted = 0;
+
+    // ------ timings the engine keeps itself (since perf_reset()) ----------
+    // llama_perf_context() counts every batch of more than one token as
+    // prompt evaluation. A speculative step decodes [last token + drafts]
+    // in one batch, so with speculation it reported no generated token at
+    // all and the generation time as prompt time. These are counted where
+    // the work happens instead: the prompt in generate(), a generated token
+    // in emit_piece(), the generation time around generate_until_done().
+    int                         perf_prompt_n   = 0;
+    int                         perf_gen_n      = 0;
+    double                      perf_prompt_ms  = 0.0;
+    double                      perf_gen_ms     = 0.0;
+    uint64_t                    perf_drafted    = 0;   // draft tokens proposed
+    uint64_t                    perf_accepted   = 0;   // … and accepted by the model
+
+    // Target and draft memory emptied together. The draft side (the MTP
+    // context, a draft model) holds the same positions as the target: one
+    // cleared without the other makes the next prompt batch start at a
+    // position the draft side already holds, and its decode fails.
+    void clear_memory() {
+        if (ctx())   llama_memory_clear(llama_get_memory(ctx()), true);
+        if (ctx_dft) llama_memory_clear(llama_get_memory(ctx_dft), true);
+        spec_prompt.clear();
+    }
     // Tokens decoded into seq 0 of the target KV so far — what the
     // speculative impls read via draft_params.prompt (ngram-* consume
     // it; draft-simple/MTP only log its size, but upstream derefs the
@@ -1041,6 +1066,7 @@ struct Engine::Impl {
     // stream callbacks.
     std::string emit_piece(llama_token id) {
         std::string piece = piece_of(id);
+        ++perf_gen_n;
         common_chat_input chunk;
         chunk.append(piece, id);
         generated_input.append(chunk);
@@ -1260,7 +1286,12 @@ struct Engine::Impl {
                                ? max_new_tokens
                                : params.n_predict > 0 ? params.n_predict : -1;
         const int n_ctx        = llama_n_ctx(ctx());
-        const int n_draft_max  = params.speculative.draft.n_max;
+        // A model with a recurrent state (Qwen4, Nemotron) can take back at
+        // most n_rs_seq positions: never draft more than it can roll back.
+        const int n_rs_seq     = (int) llama_n_rs_seq(ctx());
+        const int n_draft_max  = n_rs_seq > 0
+                                     ? std::min<int>(params.speculative.draft.n_max, n_rs_seq)
+                                     : params.speculative.draft.n_max;
 
         // Sample the FIRST token from the prompt's last-position logits.
         // From here on, last_id becomes the token sitting at the end of
@@ -1398,10 +1429,20 @@ struct Engine::Impl {
             const int n_evicted = (int) draft.size() - (int) n_draft_accepted;
             if (n_evicted > 0) {
                 // Wipe positions [n_past_inout + accepted.size() .. n_past_inout + n_tokens)
-                llama_memory_seq_rm(
-                    llama_get_memory(ctx()), /*seq=*/0,
-                    n_past_inout + (int) accepted.size(),
-                    n_past_inout + n_tokens);
+                if (!llama_memory_seq_rm(
+                        llama_get_memory(ctx()), /*seq=*/0,
+                        n_past_inout + (int) accepted.size(),
+                        n_past_inout + n_tokens)) {
+                    // The rejected tokens are still in the memory: nothing
+                    // generated after this point could be trusted. Stop, and
+                    // start the next request from an empty memory.
+                    last_error = "speculative decoding: the model could not take back "
+                                 + std::to_string(n_evicted) + " rejected draft token(s)";
+                    easyai::log::error("[easyai] %s — memory cleared\n", last_error.c_str());
+                    clear_memory();
+                    n_past_inout = 0;
+                    break;
+                }
             }
             n_past_inout += (int) accepted.size();
             // Mirror the KV in spec_prompt: last_id plus every accepted
@@ -1440,8 +1481,27 @@ struct Engine::Impl {
     // Returns the raw assistant text (may contain tool-call syntax).
     std::string generate_until_done(int & n_past_inout) {
         generated_input = common_chat_input();
+        // wall time of the whole generation, whichever way it ends
+        struct GenTimer {
+            Impl & s;
+            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+            ~GenTimer() {
+                s.perf_gen_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+            }
+        } gen_timer{*this};
         if (spec_active) {
-            return generate_until_done_spec(n_past_inout);
+            std::string out = generate_until_done_spec(n_past_inout);
+            perf_drafted  += spec_drafted;
+            perf_accepted += spec_accepted;
+            if (spec_drafted > 0) {
+                // one line per generation, always: the only place that shows
+                // whether the proposals are any good on this model
+                easyai::log::write("[easyai] speculative: %llu draft tokens, %llu accepted (%.0f%%)\n",
+                             (unsigned long long) spec_drafted, (unsigned long long) spec_accepted,
+                             100.0 * (double) spec_accepted / (double) spec_drafted);
+            }
+            return out;
         }
         const llama_vocab * vocab = llama_model_get_vocab(model());
 
@@ -1765,10 +1825,18 @@ static common_speculative_type spec_type_from_name(const std::string & s) {
 }
 
 Engine & Engine::spec_type(const std::string & name) {
+    // auto: decided per model at load() from the file's header — MTP when
+    // the file carries the head, nothing otherwise. One setting then fits
+    // every model the server starts with or swaps to.
+    p_->spec_auto = name == "auto";
+    if (p_->spec_auto) {
+        p_->params.speculative.types.clear();
+        return *this;
+    }
     common_speculative_type t = spec_type_from_name(name);
     if (t == COMMON_SPECULATIVE_TYPE_COUNT) {
         p_->last_error = "spec_type: unknown speculative type '" + name
-            + "' (valid: none, draft-simple, draft-eagle3, draft-mtp, "
+            + "' (valid: auto, none, draft-simple, draft-eagle3, draft-mtp, "
               "ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, "
               "ngram-cache)";
         return *this;
@@ -1910,6 +1978,17 @@ void Engine::Impl::plan_memory(bool force_paged) {
     paging::PlanInput in;
     in.requested = force_paged ? paging::MemoryMode::Paged : mem_requested;
     in.model     = paging::scan_gguf(params.model.path);
+    if (spec_auto) {
+        // before the contexts are created: the target needs its rollback
+        // snapshots (n_rs_seq) from the start when it is going to speculate
+        params.speculative.types.clear();
+        if (in.model.ok && in.model.n_nextn > 0) {
+            params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+            easyai::log::write("[easyai] spec_type=auto: the model has an MTP head — speculative decoding on\n");
+        } else {
+            easyai::log::write("[easyai] spec_type=auto: no MTP head in this model — speculative decoding off\n");
+        }
+    }
     in.ram_total = paging::ram_total_bytes();
     ggml_backend_dev_t gpu = first_gpu_device();
     size_t gpu_free = 0, gpu_total = 0;
@@ -1918,6 +1997,16 @@ void Engine::Impl::plan_memory(bool force_paged) {
         in.gpu_total      = gpu_total;
         in.unified_memory = ggml_backend_dev_type(gpu) == GGML_BACKEND_DEVICE_TYPE_IGPU;
     }
+    // An integrated GPU can have memory of its own (the firmware's share,
+    // outside what Linux counts as RAM): the planner adds it, and the
+    // expert cache below is sized from its free part.
+    std::uint64_t own_total = 0, own_used = 0;
+    if (in.unified_memory) {
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(gpu, &props);
+        if (paging::gpu_own_memory(props.device_id, own_total, own_used)) in.gpu_own = own_total;
+    }
+    const std::uint64_t own_free = own_total > own_used ? own_total - own_used : 0;
     paging::MemoryPlan plan = paging::plan_memory(in);
     if (force_paged) plan.reason = "auto: the full-GPU load failed (weights + KV + buffers did not fit) — paged";
 
@@ -1954,26 +2043,47 @@ void Engine::Impl::plan_memory(bool force_paged) {
                 cache = 0;
             } else if (expert_cache_mb > 0) {
                 cache = (std::uint64_t) expert_cache_mb * 1024ull * 1024ull;
-            } else if (in.unified_memory) {
-                // auto on an iGPU: off — see auto_expert_cache_bytes
+            } else if (in.unified_memory && in.gpu_own == 0) {
+                // auto on an iGPU without memory of its own: off — see
+                // auto_expert_cache_bytes
                 cache = 0;
                 info.reason += "; GPU expert cache off (unified memory: the CPU computes the experts from the page cache)";
             } else {
-                // auto on a discrete GPU: measure what the dense weights +
-                // KV + compute buffers take with a no-alloc dry run, give
-                // the rest of the VRAM to the hot-expert cache
+                // auto on a discrete GPU, or on an integrated one with
+                // memory of its own: measure what the dense weights + KV +
+                // compute buffers take with a no-alloc dry run, give the
+                // rest of that memory to the hot-expert cache
                 try {
                     auto mp = common_model_params_to_llama(params);
                     auto cp = common_context_params_to_llama(params);
                     std::vector<ggml_backend_dev_t> devs;
                     uint32_t hp_ngl = 0, hp_ngl_skip = 0, hp_nct = 0, hp_nex = 0;
                     auto dmd = common_get_device_memory_data(params.model.get_paths(), &mp, &cp, devs,
-                                                             hp_ngl, hp_ngl_skip, hp_nct, hp_nex, GGML_LOG_LEVEL_ERROR);
+                                                             hp_ngl, hp_ngl_skip, hp_nct, hp_nex,
+                                                             /* loaded */ nullptr, GGML_LOG_LEVEL_ERROR);
                     if (dmd.size() >= 2) {
-                        const std::uint64_t need = dmd[0].model + dmd[0].context + dmd[0].compute;
-                        const std::uint64_t avail = dmd[0].free > 0 ? (std::uint64_t) dmd[0].free : gpu_free;
-                        cache = paging::auto_expert_cache_bytes(avail, need, in.model.expert_bytes,
-                                                                in.ram_total, false);
+                        std::uint64_t need = dmd[0].model + dmd[0].context + dmd[0].compute;
+                        // With the cache on, the MTP draft context cannot
+                        // share the target's compute buffers (the cache
+                        // borrows them): it reserves its own.
+                        const auto & st = params.speculative.types;
+                        if (std::find(st.begin(), st.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != st.end()) {
+                            need += dmd[0].compute;
+                        }
+                        // the driver reports the integrated GPU's free memory
+                        // with the borrowable system RAM in it: count only
+                        // what is free of its own
+                        if (in.gpu_own > 0) {
+                            cache = paging::own_memory_expert_cache_bytes(own_free, need, in.model.expert_bytes);
+                            info.reason += cache > 0
+                                ? "; GPU expert cache in the GPU's own memory"
+                                : "; GPU expert cache off (what is left of the GPU's own memory would hold "
+                                  "less than a third of the experts — a smaller context leaves more)";
+                        } else {
+                            const std::uint64_t avail = dmd[0].free > 0 ? (std::uint64_t) dmd[0].free : gpu_free;
+                            cache = paging::auto_expert_cache_bytes(avail, need, in.model.expert_bytes,
+                                                                    in.ram_total, false);
+                        }
                     }
                 } catch (const std::exception & e) {
                     easyai::log::error("[easyai] memory: dry run for the expert cache failed (%s) — cache off", e.what());
@@ -2225,7 +2335,12 @@ bool Engine::load() {
     }
     if (!init_ok() && p_->params.moe_cache_size > 0) {
         // the GPU could not hold the hot-expert cache on top of the model:
-        // load again without it (the CPU computes the experts from RAM)
+        // load again without it (the CPU computes the experts from RAM).
+        // Not retried smaller: a cache that holds a small share of the
+        // experts is slower than none (2026-12-31: Nemotron 30B with 5.6
+        // of 21.3 GiB had written 436 characters after 173 s, then the GPU
+        // reset; Qwen4 35B with 2.7 of 18.7 GiB ran at 5.9–7.3 tok/s
+        // against 7.6–9.0 with no cache).
         easyai::log::error("[easyai] Engine::load: failed with a %.1f GiB GPU expert cache — retrying without it",
                            p_->params.moe_cache_size / 1073741824.0);
         p_->init.reset();
@@ -2295,28 +2410,46 @@ bool Engine::load() {
     // memory pre-emptively, so the cost is just a few extra MB.
     if (!p_->params.speculative.types.empty()) {
         const auto t0 = p_->params.speculative.types.front();
-        if (t0 == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+        if (t0 == COMMON_SPECULATIVE_TYPE_DRAFT_MTP &&
+            llama_model_n_layer_nextn(p_->init->model()) <= 0) {
+            // No prediction head in this file. Not an error: one setting
+            // (a global spec_type, a profile that matches several files)
+            // has to work for every model the server may load or swap to.
+            easyai::log::error(
+                "[easyai] spec_type=draft-mtp: this model has no MTP head "
+                "— running without speculation\n");
+        }
+        else if (t0 == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
             // Build a SECOND llama_context against the SAME target model
-            // with ctx_type=MTP. The MTP heads in the model produce draft
-            // tokens here; the original context verifies them. This is
-            // structurally how llama-server does it (see
-            // tools/server/server-context.cpp ~line 800).
+            // with ctx_type=MTP. The MTP head in the model produces draft
+            // tokens here; the original context verifies them. Same
+            // settings as llama.cpp's own helper
+            // (common_speculative_init_result, common/speculative.cpp):
+            //   * ctx_other = the target: the two never compute at the same
+            //     time, so the draft context allocates its graphs in the
+            //     target's compute buffers instead of reserving its own
+            //     (2.5 GiB on Qwen4 35B with a 2048-token ubatch);
+            //   * n_ctx = the target's real size (it may have been reduced
+            //     to fit), so both hold the same number of positions;
+            //   * n_rs_seq = 0: the head needs no rollback snapshots.
+            // The draft context must be freed before the target (~Impl,
+            // reload): llama.cpp asserts a parent has no children left.
             auto cparams_mtp = common_context_params_to_llama(p_->params);
             // the MTP head runs on the same weights: no second GPU expert
             // cache and no pager hook on the draft context
             cparams_mtp.moe_cache_size    = 0;
             cparams_mtp.cb_eval           = nullptr;
             cparams_mtp.cb_eval_user_data = nullptr;
-            cparams_mtp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-            cparams_mtp.n_rs_seq = 0;
+            cparams_mtp.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
+            cparams_mtp.n_ctx     = llama_n_ctx(p_->init->context());
+            cparams_mtp.n_rs_seq  = 0;
+            cparams_mtp.ctx_other = p_->init->context();
             p_->ctx_dft = llama_init_from_model(p_->init->model(), cparams_mtp);
             if (!p_->ctx_dft) {
                 p_->last_error =
-                    "spec_type=draft-mtp: failed to create MTP draft "
-                    "context — the model probably wasn't trained with "
-                    "MTP heads (try a Qwen3.5/3.6, DeepSeek V3, or "
-                    "MimoVL build, OR remove --spec-type to run "
-                    "autoregressive)";
+                    "spec_type=draft-mtp: failed to create the MTP draft "
+                    "context (not enough memory for it, or this llama.cpp "
+                    "has no MTP graph for this architecture)";
                 easyai::log::error("[easyai] Engine::load: %s",
                                    p_->last_error.c_str());
                 return false;
@@ -2460,6 +2593,10 @@ bool Engine::reload(const std::string & new_model_path) {
 
     p_->spec_active = false;
     p_->spec_mtp    = false;
+    p_->spec_prompt.clear();
+    // both pointed into the contexts just freed
+    p_->params.speculative.draft.ctx_tgt = nullptr;
+    p_->params.speculative.draft.ctx_dft = nullptr;
     p_->history.clear();              // new model ⇒ fresh conversation
     p_->loaded      = false;
     p_->params.model.path = new_model_path;
@@ -2475,12 +2612,12 @@ void Engine::reset() {
     if (!p_->system_prompt.empty()) {
         p_->history.push_back({ "system", p_->system_prompt, {}, {}, "", "", "" });
     }
-    if (p_->ctx())     llama_memory_clear(llama_get_memory(p_->ctx()), true);
+    p_->clear_memory();
     if (p_->sampler)   common_sampler_reset(p_->sampler);
 }
 
 void Engine::clear_kv() {
-    if (p_->ctx())   llama_memory_clear(llama_get_memory(p_->ctx()), true);
+    p_->clear_memory();
     if (p_->sampler) common_sampler_reset(p_->sampler);
 }
 
@@ -2511,6 +2648,30 @@ std::string Engine::generate() {
     int n_past = llama_memory_seq_pos_max(llama_get_memory(p_->ctx()), 0) + 1;
     if (n_past < 0) n_past = 0;
 
+    // Speculation: put the draft side at the same position as the target
+    // before anything is fed. It can be ahead (the target was cleared for a
+    // new request or a retry; the last step's rejected draft tokens were
+    // never trimmed because the generation ended there) — trim it. It can
+    // be behind (it was created or cleared while the target kept its
+    // memory) — then both start from zero, the only state they can share.
+    if (p_->spec_active && p_->ctx_dft) {
+        llama_memory_t mem_dft = llama_get_memory(p_->ctx_dft);
+        if (n_past == 0) {
+            llama_memory_clear(mem_dft, true);
+        } else {
+            llama_memory_seq_rm(mem_dft, /*seq=*/0, n_past, /*p1=*/-1);
+            const int n_dft = llama_memory_seq_pos_max(mem_dft, 0) + 1;
+            if (n_dft != n_past) {
+                easyai::log::write("[easyai] speculative: draft memory out of step (draft %d, model %d) "
+                                   "— both cleared, the prompt is read again\n", n_dft, n_past);
+                p_->clear_memory();
+                n_past = 0;
+            }
+        }
+        p_->spec_drafted  = 0;
+        p_->spec_accepted = 0;
+    }
+
     // For simplicity we re-render from scratch and feed whatever isn't yet
     // in cache. Tokenize the *full* rendered prompt and skip the prefix that
     // matches the existing KV. (Simple safe approach: tokenize all, decode
@@ -2522,7 +2683,7 @@ std::string Engine::generate() {
 
     if ((int) all.size() < n_past) {
         // History was rolled back (reset/edit); restart from scratch.
-        llama_memory_clear(llama_get_memory(p_->ctx()), true);
+        p_->clear_memory();
         n_past = 0;
     }
     std::vector<llama_token> tail(all.begin() + n_past, all.end());
@@ -2577,6 +2738,8 @@ std::string Engine::generate() {
             }
         }
         const auto t_eval1 = std::chrono::steady_clock::now();
+        p_->perf_prompt_n  += n_to_eval;
+        p_->perf_prompt_ms += std::chrono::duration<double, std::milli>(t_eval1 - t_eval0).count();
         // Mirror llama-server's "prompt eval time" line. Fired once
         // per generate() call right after the prompt-eval loop and
         // BEFORE the first token is sampled — streaming consumers
@@ -2738,7 +2901,7 @@ std::string Engine::chat_continue() {
                     thought_retries, kMaxThoughtRetries,
                     "model produced reasoning but no visible reply (thought-only)");
             }
-            llama_memory_clear(llama_get_memory(p_->ctx()), true);
+            p_->clear_memory();
             if (p_->on_hop_reset) p_->on_hop_reset();
             continue;
         }
@@ -2901,7 +3064,7 @@ std::string Engine::chat_continue() {
                     "the final answer.",
                     {}, {}, "", "", ""
                 });
-                llama_memory_clear(llama_get_memory(p_->ctx()), true);
+                p_->clear_memory();
                 if (p_->on_hop_reset) p_->on_hop_reset();
                 final_text.clear();
                 continue;
@@ -3053,17 +3216,22 @@ std::string Engine::model_path()    const { return p_->params.model.path; }
 Engine::PerfData Engine::perf_data() const {
     PerfData out;
     if (!p_->loaded || !p_->ctx()) return out;
-    auto d = llama_perf_context(p_->ctx());
-    out.n_prompt_tokens    = d.n_p_eval;
-    out.n_predicted_tokens = d.n_eval;
-    out.prompt_ms          = d.t_p_eval_ms;
-    out.predicted_ms       = d.t_eval_ms;
+    // the engine's own counters — see Impl::perf_prompt_n
+    out.n_prompt_tokens    = p_->perf_prompt_n;
+    out.n_predicted_tokens = p_->perf_gen_n;
+    out.prompt_ms          = p_->perf_prompt_ms;
+    out.predicted_ms       = p_->perf_gen_ms;
+    out.n_drafted          = (int) p_->perf_drafted;
+    out.n_draft_accepted   = (int) p_->perf_accepted;
     out.n_ctx_used = llama_memory_seq_pos_max(llama_get_memory(p_->ctx()), 0) + 1;
     if (out.n_ctx_used < 0) out.n_ctx_used = 0;
     return out;
 }
 
 void Engine::perf_reset() {
+    p_->perf_prompt_n = p_->perf_gen_n = 0;
+    p_->perf_prompt_ms = p_->perf_gen_ms = 0.0;
+    p_->perf_drafted = p_->perf_accepted = 0;
     if (p_->loaded && p_->ctx()) llama_perf_context_reset(p_->ctx());
 }
 
@@ -3112,7 +3280,7 @@ void Engine::clear_history() {
     p_->history.clear();
     if (p_->ctx()) {
         try {
-            llama_memory_clear(llama_get_memory(p_->ctx()), true);
+            p_->clear_memory();
         } catch (const std::exception & e) {
             fprintf(stderr,
                 "[easyai] WARNING: GPU error during KV cache clear: %s "

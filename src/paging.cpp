@@ -127,6 +127,7 @@ static bool scan_one(const std::string & path, GgufFootprint & f, bool first) {
         f.n_layer       = (std::uint32_t) kv_u64(c, a + "block_count", found);
         f.n_expert      = (std::uint32_t) kv_u64(c, a + "expert_count", found);
         f.n_expert_used = (std::uint32_t) kv_u64(c, a + "expert_used_count", found);
+        f.n_nextn       = (std::uint32_t) kv_u64(c, a + "nextn_predict_layers", found);
     }
     const std::int64_t n = gguf_get_n_tensors(c);
     for (std::int64_t i = 0; i < n; ++i) {
@@ -218,6 +219,28 @@ MemoryPlan plan_memory(const PlanInput & in) {
                                          : std::max<std::uint64_t>(512 * MiB, total / 32);
     p.weight_budget = total > reserve ? total - reserve : 0;
 
+    // integrated GPU with memory of its own — see paging.hpp
+    const std::uint64_t own = in.unified_memory ? in.gpu_own : 0;
+    std::uint64_t borrowed = 0;
+    bool own_plain = own == 0;   // true: describe the memory as before
+    if (own > 0) {
+        const std::uint64_t overhead = std::max<std::uint64_t>(512 * MiB, own / 32);
+        const std::uint64_t own_use  = own > overhead ? own - overhead : 0;
+        borrowed = p.weight_budget / 2;
+        std::uint64_t b = own_use + borrowed;
+        if (in.gpu_total > 0) {   // never more than the device can hold at all
+            const std::uint64_t cap = in.gpu_total - std::min(in.gpu_total, std::max<std::uint64_t>(512 * MiB, in.gpu_total / 32));
+            b = std::min(b, cap);
+        }
+        if (b > p.weight_budget) {
+            p.weight_budget = b;
+            borrowed = b > own_use ? b - own_use : 0;
+        } else {
+            borrowed = 0;   // the plain unified budget stays: nothing new to say
+            own_plain = true;
+        }
+    }
+
     if (in.requested == MemoryMode::Gpu) {
         p.mode = MemoryMode::Gpu;
         p.reason = "memory_mode = gpu";
@@ -234,7 +257,9 @@ MemoryPlan plan_memory(const PlanInput & in) {
                                 : "auto: memory size unknown — full GPU";
         return p;
     }
-    const char * where = on_ram ? (in.gpu_total == 0 ? "RAM" : "unified RAM") : "VRAM";
+    const std::string where = !own_plain
+        ? "GPU memory (" + gib(own) + " of its own, " + gib(borrowed) + " shared with the system)"
+        : std::string(on_ram ? (in.gpu_total == 0 ? "RAM" : "unified RAM") : "VRAM");
     if (in.model.tensor_bytes <= p.weight_budget) {
         p.mode = MemoryMode::Gpu;
         p.reason = "auto: weights " + gib(in.model.tensor_bytes) + " fit in " +
@@ -246,6 +271,23 @@ MemoryPlan plan_memory(const PlanInput & in) {
                    (in.model.moe() ? " — routed experts paged from disk" : " — dense layers split GPU/disk");
     }
     return p;
+}
+
+bool gpu_own_memory(const char * pci_id, std::uint64_t & total, std::uint64_t & used) {
+    total = used = 0;
+    if (!pci_id || !*pci_id) return false;
+    // "0000:e4:00.0" only: the id goes into a path
+    for (const char * c = pci_id; *c; ++c) {
+        if (!std::isxdigit((unsigned char) *c) && *c != ':' && *c != '.') return false;
+    }
+    const std::string dir = std::string("/sys/bus/pci/devices/") + pci_id + "/";
+    auto read = [&](const char * name, std::uint64_t & out) {
+        std::ifstream f(dir + name);
+        return (bool) (f >> out);
+    };
+    if (!read("mem_info_vram_total", total) || total == 0) { total = 0; return false; }
+    if (!read("mem_info_vram_used", used)) used = 0;
+    return true;
 }
 
 std::uint64_t ram_total_bytes() {
@@ -283,6 +325,13 @@ std::uint64_t auto_expert_cache_bytes(std::uint64_t available, std::uint64_t gpu
     std::uint64_t c = available - gpu_need - floor;
     c = std::min(c, expert_bytes);
     return c < 1 * GiB ? 0 : c;
+}
+
+std::uint64_t own_memory_expert_cache_bytes(std::uint64_t own_free, std::uint64_t gpu_need,
+                                            std::uint64_t expert_bytes) {
+    const std::uint64_t cache = auto_expert_cache_bytes(own_free, gpu_need, expert_bytes, 0, /*unified=*/false);
+    if (cache < expert_bytes / 3) return 0;   // too small to pay — see paging.hpp
+    return cache;
 }
 
 int dense_gpu_layers(std::uint64_t tensor_bytes, std::uint32_t n_layer, std::uint64_t gpu_budget) {

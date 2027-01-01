@@ -234,7 +234,7 @@ struct CliArgs {
         "                                 draft-eagle3). Must share vocabulary with the\n"
         "                                 target.\n"
         "      --spec-draft-n-max <n>    Max draft tokens per speculation step.\n"
-        "                                 Typical MTP: 6. Default 16.\n"
+        "                                 Measured with 2. Default 3.\n"
         "\n  -h, --help                    Show this help and exit\n",
         argv0);
     std::exit(1);

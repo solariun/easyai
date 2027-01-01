@@ -27,6 +27,7 @@ the lib surface.
 |----------------------|----------------------------------------------------------------------------------------------------------------------------------------------------|
 | `easyai-local`       | Local-only REPL: loads a GGUF in-process via `easyai::Engine` (driven through `easyai::Session`). Drop-in `llama-cli` replacement — one-shot scripting (`-p`), tools, presets, optional `<think>` strip, sandboxed `*_file` tools, opt-in `bash` tool. |
 | `easy-code`          | **Your AI helper in the terminal** (formerly `easyai-cli`) — talks to any OpenAI-protocol server, no local model.  Works like a coding agent in the folder you start it in: reads and changes files and runs commands, **asking before it changes anything** (four modes: ask / edits / plan / auto).  Full-screen [Graphicx](https://github.com/solariun/Graphicx) app with a first-run Setup page, Settings (F2), Help (F1) and the Models manager (F3); markdown, diffs, `/`-commands, `@`-files, themes.  `--plain` line REPL, `--shell` hybrid AI shell, `-p` one-shot.  Full sampling control, plan tool, server-management subcommands (`--list-models`, `--list-tools`, `--health`, `--props`, `--metrics`, `--set-preset`).  HTTPS via OpenSSL.  Full doc: [`easy-code.md`](easy-code.md). |
+| `easyai-config`      | **The configurator of `easyai.ini` in the terminal.**  A full-screen [Graphicx](https://github.com/solariun/Graphicx) app: every section and every key has a control fit for its type, with its explanation beside it; a key with a fixed set of values offers only those, each with what it means; a wrong value is refused with a sentence before anything is written; the file keeps its notes and its earlier versions.  Also works in scripts (`check`, `list`, `get`, `set`, `explain`, `add`, `remove`, `schema`).  Drawn from the same description as the dashboard's **Settings** tab ([INIx](https://github.com/solariun/INIx)), so both always offer the same keys with the same rules. |
 | `easyai-server`      | Drop-in `llama-server` replacement: OpenAI-compat HTTP **with full SSE streaming**, embedded SvelteKit webui, Bearer auth, Prometheus `/metrics`, KV-cache controls, flash-attn, mlock, **models larger than memory** (MoE experts paged from disk with a GPU hot-expert cache — `memory_mode`).  Built-in **[MODELS dashboard](MODELS.md)** (`/models`) — native hardware-aware model recommendations, local-model parameters + in-process hot-swap, a GGUF download manager and a whisper voice-model panel, password-gated.  Speaks MCP, OpenAI, Ollama and OpenAI audio (`/v1/audio/transcriptions`, `/v1/audio/speech` with Kokoro-82M in C++, mic chip in the chat) from one process; optional TLS.  Carries the always-listening **voice assistant** ("hello Max" / "olá Max" on the box's own mic and speaker, Linux ALSA / macOS CoreAudio, no third-party libs; 1.5 s pause, three sounds, answer spoken with a male pt-BR / en voice, thinking off, tools run inside; `[ASSISTANT] enabled = on`, a dashboard tab with every device, voice and key) — a separate `easyai-assistant` binary until 2026-11-14.  Full docs: [`easyai-server.md`](easyai-server.md), [`easyai-assistant.md`](easyai-assistant.md). |
 | `easyai-mcp-server`  | **Standalone Model Context Protocol provider — no model loaded.** Same tool catalogue as `easyai-server` (built-ins + knowledge tools + external-tools), exposed over `POST /mcp` with a configurable cpp-httplib worker pool (`--threads`) and an in-flight `tools/call` cap (`--max-concurrent-calls`) for thousands-of-clients deployments.  Full doc: [`easyai-mcp-server.md`](easyai-mcp-server.md). |
 | `easyai-library-demo`| Five-line `easyai::Session` template — pair with [`LIB_GUIDE.md`](LIB_GUIDE.md).  The smallest "build an agent, register a tool, chat" program in the repo. |
@@ -217,6 +218,179 @@ A running log of user-facing changes. Latest first — keep this list
 current as features land so anyone returning to the repo (or
 landing on it for the first time) sees what shipped recently.
 
+### 2027-01-01 — restarting from the dashboard is safe; what a large context costs
+
+**Restart.** Three restarts of `easyai-server` within a minute from the
+dashboard (Services tab, or `/models/api/services/action`) used to stop
+the service: systemd allows the unit two starts a minute, meant for a
+crash loop, and counts a restart you ask for as well. The server now
+clears that counter (`systemctl reset-failed`) before a start or restart
+you ask for. A crash loop is still stopped after two tries. Tried with a
+throwaway unit on systemd 257 (three restarts failed before, six in a
+row pass now) and on the installed server: four restarts in 18 s, the
+service stayed up. It takes effect with the next `--upgrade`.
+
+**Context.** The context is paid in GPU memory, and on a small GPU that
+memory is what makes a paged model fast (the expert cache). Qwen4 35B
+UD-Q4_K_M on a Radeon 680M with 16 GiB of its own:
+
+| `context` | GPU expert cache | Generation | Before the first token (4 100-token prompt) |
+|---|---|---|---|
+| 524288 | off | 7.0 / 6.6 tok/s | 92 / 70 s |
+| 262144 | off | 6.5 / 7.9 | 91 / 71 s |
+| 262144 | 5.1 GiB, forced (`expert_cache = 5200`) | 7.6 / 8.0 | 72 / 52 s |
+| 131072 | 8.2 GiB, automatic | 10.0 / 10.3 | 51 / 39 s |
+
+Halving 524288 to 262144 changes nothing by itself; 131072 is the first
+size that leaves room for a cache the automatic rule accepts. Details:
+[`spec.md`](spec.md), "2027-01-01 — context 262144 on the box".
+
+### 2026-12-31 — llama.cpp of 2026-12-31, Mistral 5 Nano, one way to upgrade
+
+easyai is now built on llama.cpp `6ea86e8` (2026-12-31; it was `6e57182`
+of 2026-12-19). The reason was **Mistral 5 Nano** (`NemoChonk`, 95B with
+7B active): on the old version it stalled after 191 tokens or reset the
+GPU after 15; on the new one it answers.
+
+Measured again on the same machine (Ryzen 9 6900HX, Radeon 680M with
+16 GiB of its own; generation speed, `context = 32768` unless said):
+
+| Model | Loaded how | Now | Before |
+|---|---|---|---|
+| Gemma 4 26B QAT q4_0 | whole in GPU memory | 27.2 / 26.6 tok/s | 27.1 / 26.6 |
+| Gemma 4 26B UD-Q4_K_M | whole in GPU memory | 15.2 / 15.0 | 15.4 / 15.4 |
+| Jumping Coder Gemma 4 26B Q4_K_M | whole in GPU memory | 18.6 | not measured |
+| Qwen4 35B Coder | paged, 10.5 GiB GPU cache | 11.4 cold, 14.1–16.6 warm | 12.1 cold, 17.1–18.5 warm |
+| Qwen4 35B Coder, `context = 524288` | paged, no cache | 6.8 / 8.1 | 7.2–9.2 |
+| Qwen4 35B UD, `context = 524288` | paged, no cache | 7.0 / 6.6 | not measured |
+| Qwen4 35B Coder with MTP | paged, 8.0 GiB cache | 9.2 / 11.1 / 11.3 | 9.1 / 8.9 / 11.9 |
+| Mistral 5 Nano Concise v2 Q4_K_M (49.4 GiB) | paged, no cache | 2.3 / 2.5, complete answers | did not run |
+| Mistral 5 Nano Concise with MTP | paged, no cache | 1.9 / 2.0 | did not run |
+| Qwen3.8 Flash 177B Q4_K_M (111 GiB) | paged, no cache | 1.1, complete answer; 415 s before the first token | not measured this way |
+| Nemotron 3.5 Super VL 120B (80.9 GiB) | paged, no cache | about 0.4; no answer in 15 minutes (413 s for the prompt) | not measured this way |
+
+- **Mistral 5 Nano works and is slow here**: about 2.4 tok/s, and 164 s
+  before the first token. The original preview thought for 1 731 tokens
+  without answering; the *Concise* fine-tune answered in about 1 200.
+  MTP makes it slower, as on Qwen4.
+- **Nothing else moved by a clear margin.** Qwen4 with the GPU cache came
+  out 2–3 tok/s lower when warm; whether that is the new llama.cpp or the
+  spread between runs is open.
+- **`--latest` is gone; `--upgrade` is the one way to update**: easyai,
+  llama.cpp and whisper.cpp at the tested versions, every submodule down
+  the line at the commit easyai records, then build and install. The
+  newest llama.cpp did not build until one call was changed, which is why
+  "newest" now arrives as a tested version inside an easyai commit.
+  `--llama-ref latest` is still there for trying one by hand.
+- **Known weakness, fixed on 2027-01-01 (entry above)**: three restarts
+  of the service within a minute stopped it until
+  `sudo systemctl reset-failed easyai-server && sudo systemctl start easyai-server`.
+
+Method and every number: [`spec.md`](spec.md), "Moved to llama.cpp
+`6ea86e8`".
+
+### 2026-12-31 — a configurator for `easyai.ini`, in the browser and in the terminal
+
+`easyai.ini` has about 280 keys. Until now the only way to change one was
+a text editor and the notes in the file. Now every key has a control fit
+for its type, with its explanation beside it, in two places that are drawn
+from **one description** of the file
+([INIx](https://github.com/solariun/INIx), `src/settings.cpp`):
+
+- **`/models` → Settings** in the dashboard;
+- **`easyai-config`** in the terminal, full screen
+  ([Graphicx](https://github.com/solariun/Graphicx)).
+
+What both do:
+
+- a switch is a switch, a number has its range and its step, a key with a
+  fixed set of values offers **only those, each with what it means**;
+- the explanation says what the key does, what a lower and a higher value
+  change, the default, and when the change applies;
+- a wrong value is refused with a sentence and **nothing is written**;
+  several changes are written together or not at all;
+- the file keeps its notes and its order, and the earlier version is kept
+  beside it (`.easyai.ini.history/`);
+- passwords, keys and MCP tokens are never shown, only "set" / "not set";
+- model profiles (`[MODEL_<pattern>]`), peer models and MCP users are
+  added and removed there; a new MCP user's token is shown once;
+- a key added to the description appears in both, with the same rules. A
+  test fails when the server reads a key the description does not have.
+
+```bash
+sudo -u easyai easyai-config            # full screen
+easyai-config check                     # every problem with its line
+easyai-config explain ENGINE.memory_mode
+sudo -u easyai easyai-config set ENGINE.context=65536 ENGINE.temperature=0.7
+```
+
+The server reads the file when it starts: both say so after a save, and
+the page has a **Restart now** button. The text editor of the Services tab
+is still there.
+
+Not done yet: the Settings page was built and its requests tested, but
+nobody has looked at it in a browser so far; the terminal configurator was
+tested by driving it with keys and reading the screen, not by a person at
+a terminal.
+
+Details: [`spec.md`](spec.md) "Configurator — one description, two
+editors", [`easyai-server.md`](easyai-server.md) section 1.
+
+### 2026-12-31 — speed, measured: what makes a model fast on a small GPU
+
+Measured on a Ryzen 9 6900HX with a Radeon 680M that has 16 GiB of its own
+memory (generation speed, same two questions, `context = 32768`):
+
+| Model | Loaded how | Speed |
+|---|---|---|
+| Gemma 4 26B, unsloth UD-Q4_K_M (15.8 GiB) | paged from disk — what `auto` picked then | 11.2 tok/s |
+| same | `memory_mode = gpu` | 16.2 tok/s |
+| Gemma 4 26B, Google QAT q4_0 (13.4 GiB) | `memory_mode = gpu`, whole in the GPU's own memory | **28.3 tok/s** |
+| Qwen4 35B Coder (33.6 GiB) | paged — what `auto` picked then | 7.6–9.0 tok/s |
+| same | paged + `expert_cache = 12000` | 10.7 cold, **19.2 tok/s** warm |
+| Nemotron 3.5 Lightning 30B (23.5 GiB) | paged / `memory_mode = gpu` | 3.5 / 4.8 tok/s |
+
+**Built from those measurements, the same day** — nothing to set, the
+defaults do it:
+
+| Model | What `auto` now chooses | Speed |
+|---|---|---|
+| Gemma 4 26B QAT q4_0 | whole in GPU memory | **27 tok/s** (was 11) |
+| Gemma 4 26B UD-Q4_K_M | whole in GPU memory | 15.4 tok/s (was 11.2) |
+| Qwen4 35B Coder | paged, 10.5 GiB of hot experts in the GPU | 12 cold, **17–18 tok/s** warm (was 7.6–9.0) |
+| Nemotron 3.5 Lightning 30B | paged, no cache | 3.6 tok/s (unchanged) |
+
+- **`memory_mode = auto` counts the memory an integrated GPU has of its
+  own** (plus half of what the main memory can spare): a model that fits
+  there loads whole.
+- **`expert_cache = auto` uses that memory** for a model that does not
+  fit — unless it would hold less than a third of the experts, where a
+  cache measured slower than none. A very large `context` takes the same
+  memory: with `context = 524288` Qwen4 fell to 5.9–7.3 tok/s with the
+  small cache that was left (7.2–9.2 now that the rule leaves it off),
+  with 131072 it kept 8.4 / 15.6.
+- **MTP (`spec_type = draft-mtp`) is repaired**: any number of requests
+  (the second one used to fail), real timings, `draft_n` /
+  `draft_n_accepted` in the `timings` block, no extra GPU memory, and a
+  model without the head just runs without it.
+- **New `spec_type = auto`**: MTP when the model's file has the head,
+  nothing otherwise — one setting for every model.
+- **MTP is not a speed-up on a paged model**: Qwen4 35B measured 9 tok/s
+  with it against 12–18 without (the experts are computed one token at a
+  time, so checking three tokens costs three times one). The first notes
+  in `spec.md` and the server manual said "about 14 tok/s" for MTP; that
+  number was wrong and is corrected there.
+
+Still open: prompt reuse between requests (10 to 100 s before the first
+token, every time), profiles that follow a model swap, and one GPU reset
+seen with Nemotron 30B and an expert cache. All of it, with the method, in
+[`spec.md`](spec.md) "Speed on a small GPU with its own memory".
+`spec_type = ngram-*` still does nothing in this version.
+
+Also fixed: **a model download no longer starts over when the connection
+drops.** It keeps what arrived and asks for the rest; the finished file
+must have the size HuggingFace lists.
+
 ### 2026-12-30 — tool calls no longer show up as the answer (token ids for the parser)
 
 In the web UI a Qwen4 tool call was printed as raw text in the answer
@@ -351,11 +525,19 @@ Qwen4 GGUFs (architecture `qwen4exp`) stopped at `unknown pre-tokenizer type:
 `6e57182` (2026-12-19), which knows the `qwen4` tokenizer and the newer
 `qwen4exp` tensors; whisper.cpp stays pinned. `--upgrade` picks it up.
 
-New: `install_easyai_server.sh --latest` upgrades with the **newest**
-llama.cpp, whisper.cpp and Graphicx instead of the tested pins (the default
-stays pinned). If upstream broke something, the build stops and says so; a
-plain `--upgrade` goes back to the pins. `--llama-ref latest` now really
-moves a pinned checkout (it used to stay on the old pin).
+`--llama-ref latest` now really moves a pinned checkout (it used to stay on
+the old pin).
+
+**2026-12-31: `--latest` is gone; `--upgrade` is the one way to update.**
+`install_easyai_server.sh --upgrade` pulls easyai, puts llama.cpp and
+whisper.cpp at the commits easyai was tested with, brings **every submodule,
+down the line** (a submodule's own submodules too) to the commit the pulled
+checkout records, rebuilds and reinstalls. `--latest` (newest llama.cpp,
+whisper.cpp and submodules, untested) is refused with a line that says so.
+The reason: on the same day the newest llama.cpp did not build with easyai
+until one call was changed, so "newest" must arrive as a tested pin in an
+easyai commit. The pin is now `6ea86e8` (2026-12-31). To try a newer
+llama.cpp by hand there is still `--llama-ref latest`.
 
 ### 2026-12-13 — `easyai-cli` is now `easy-code`, rebuilt on Graphicx
 

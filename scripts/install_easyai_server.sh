@@ -62,8 +62,11 @@
 #   ./install_easyai_server.sh --webui-title "AI Box"
 #   ./install_easyai_server.sh --webui-icon /path/to/logo.svg   # ico|png|svg|gif|jpg|webp
 #   ./install_easyai_server.sh --webui-password 's3cret'  # /models gate (default 0000)
-#   ./install_easyai_server.sh --upgrade             # git pull + rebuild (a pull that
-#                                                    #   changes this script restarts it)
+#   ./install_easyai_server.sh --upgrade             # git pull of easyai, llama.cpp and
+#                                                    #   whisper.cpp at the tested pins, every
+#                                                    #   submodule down the line at the commit
+#                                                    #   easyai records, then rebuild (a pull
+#                                                    #   that changes this script restarts it)
 #   ./install_easyai_server.sh --force               # CLEAN-SLATE rewrite:
 #                                                    #   - easyai.ini backed up
 #                                                    #     to .bak then replaced
@@ -89,10 +92,6 @@
 #   ./install_easyai_server.sh --llama-ref latest    # track llama.cpp main instead of the
 #                                                    #   tested pin (default: sha in llama_ref
 #                                                    #   below; also --whisper-ref)
-#   ./install_easyai_server.sh --latest              # --upgrade with the NEWEST llama.cpp,
-#                                                    #   whisper.cpp and submodules (Graphicx)
-#                                                    #   instead of the tested pins; a plain
-#                                                    #   --upgrade goes back to the pins
 #   ./install_easyai_server.sh --no-whisper          # skip voice transcription (whisper.cpp)
 #   ./install_easyai_server.sh --no-assistant        # write [ASSISTANT] enabled = off (the voice assistant
 #                                                    #   built into easyai-server: "hello max" on the box's
@@ -246,10 +245,11 @@ easyai_ref=""                                 # empty = main; pass --ref <sha|ta
 # llama.cpp and whisper.cpp are pinned to the upstream commits easyai was
 # last built and tested against (see spec.md "llama.cpp API port"). Upstream
 # changes the common/chat API without notice; a floating main broke the
-# Linux build on 2026-10-15. --llama-ref latest / --whisper-ref latest track
-# upstream main instead (your build, your risk); --latest does both and also
-# moves easyai's submodules (Graphicx) to their newest commits.
-llama_ref="6e57182938fdf4a0a201d12efadef3534b8bed4d"      # 2026-12-19; --llama-ref <sha|tag|latest>
+# Linux build on 2026-10-15, and again on 2026-12-31 (one changed call).
+# --llama-ref latest / --whisper-ref latest track upstream main instead
+# (your build, your risk). There is no --latest any more (2026-12-31):
+# --upgrade is the one way to update, and it builds what was tested.
+llama_ref="6ea86e84164929ef675bc0dbbfaef131f9117427"      # 2026-12-31; --llama-ref <sha|tag|latest>
 whisper_ref="0c7be696371069e0baa2515ed7aa08d5a5473aa6"    # 2026-10-12; --whisper-ref <sha|tag|latest>
 
 install_prefix="/usr"
@@ -283,7 +283,6 @@ do_model=1
 do_upgrade=0
 do_uninstall=0                                # --uninstall (1) keeps models/settings/data; --uninstall-all (2) deletes them
 assume_yes=0                                  # -y / --yes: uninstall without asking
-do_latest=0                                   # --latest: newest llama.cpp, whisper.cpp, submodules
 copy_model=0
 do_rocm_install=1                             # auto-install minimal ROCm SDK
                                               # (rocm-hip-runtime + rocm-hip-
@@ -607,7 +606,7 @@ while [[ $# -gt 0 ]]; do
         --uninstall)        [[ $do_uninstall -eq 2 ]] || do_uninstall=1; shift ;;
         --uninstall-all)    do_uninstall=2; shift ;;
         -y|--yes)           assume_yes=1; shift ;;
-        --latest)           do_latest=1; do_upgrade=1; shift ;;
+        --latest)           echo "--latest is gone: --upgrade updates easyai, llama.cpp, whisper.cpp and every submodule to the tested versions; --llama-ref latest tries the newest llama.cpp" >&2; exit 2 ;;
         --enable-now)       do_enable_now=1; shift ;;
         --no-enable)        do_enable_now=0; shift ;;
         --force-service)    do_force_service=1; shift ;;
@@ -709,11 +708,6 @@ while [[ $# -gt 0 ]]; do
             exit 2 ;;
     esac
 done
-# --latest wins over --llama-ref / --whisper-ref: everything at its newest.
-if [[ $do_latest -eq 1 ]]; then
-    llama_ref="latest"
-    whisper_ref="latest"
-fi
 
 # ---------- helpers ---------------------------------------------------------
 log()  { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
@@ -1009,7 +1003,7 @@ if [[ $do_uninstall -ne 0 ]]; then
     un_units_dir="$un_root/etc/systemd/system"
     un_bin="$un_root$install_prefix/bin"
     un_units=("$service_name" easyai-assistant.service easyai-tts-kokoro.service easyai-tdp.timer easyai-tdp.service)
-    un_progs=(easyai-server easy-code easyai-local easyai-agent easyai-chat easyai-recipes easyai-mcp-server easyai-cli easyai-assistant)
+    un_progs=(easyai-server easy-code easyai-config easyai-local easyai-agent easyai-chat easyai-recipes easyai-mcp-server easyai-cli easyai-assistant)
     un_files=("$un_root/etc/ld.so.conf.d/easyai.conf" "$un_root/etc/security/limits.d/easyai.conf"
               "$un_root/etc/polkit-1/rules.d/50-easyai-services.rules" "$un_root/etc/sysctl.d/60-easyai-swap.conf"
               "$un_root/etc/avahi/services/easyai.service")
@@ -1184,8 +1178,8 @@ printf '    flags            = install:%s build:%s groups:%s limits:%s kernel:%s
     "$do_install" "$do_build" "$do_groups" "$do_limits" "$do_kernel"
 printf '                       service:%s model:%s avahi:%s presets:%s\n' \
     "$do_service" "$do_model" "$do_avahi" "$do_presets"
-printf '                       enable_now:%s force_service:%s upgrade:%s latest:%s\n' \
-    "$do_enable_now" "$do_force_service" "$do_upgrade" "$do_latest"
+printf '                       enable_now:%s force_service:%s upgrade:%s\n' \
+    "$do_enable_now" "$do_force_service" "$do_upgrade"
 echo
 
 if [[ $do_model -eq 1 && -z "$model_src" ]]; then
@@ -1403,8 +1397,11 @@ fetch_repo() {
         log "checking out ref '$ref' in $dir"
         git -C "$dir" checkout "$ref"
     fi
-    # easyai carries Graphicx (easy-code's UI) as a submodule; a ref or a
-    # pull can move its commit, so sync and update after every checkout.
+    # easyai carries its UI and settings libraries as submodules (Graphicx,
+    # INIx, …), which may have submodules of their own; a ref or a pull can
+    # move any of their commits, so sync and update all of them, down the
+    # line (--recursive), after every checkout. They go to the commits the
+    # checkout records — the ones easyai was built and tested with.
     if [[ -f "$dir/.gitmodules" ]]; then
         log "git submodule sync + update --init --recursive in $dir"
         git -C "$dir" submodule sync --recursive
@@ -1413,13 +1410,6 @@ fetch_repo() {
             warn "submodule update failed in $dir — restoring the pinned submodule commits (--force)"
             git -C "$dir" submodule update --init --recursive --force \
                 || die "git submodule update failed in $dir — check 'git -C $dir submodule status'"
-        fi
-        # --latest: every submodule to the tip of its remote branch instead
-        # of the commit easyai records. The next run without --latest puts
-        # the recorded commits back (the update above).
-        if [[ $do_latest -eq 1 ]]; then
-            log "git submodule update --remote in $dir (--latest)"
-            git -C "$dir" submodule update --init --recursive --remote
         fi
     fi
     # Show the resulting HEAD so logs make the upgrade visible.
@@ -1495,11 +1485,12 @@ fi
 # ---------- build easyai ----------------------------------------------------
 if [[ $do_build -eq 1 ]]; then
     log "configuring easyai build (backend=$backend_resolved)"
-    # The configure step would put the recorded submodule commits back and
-    # undo --latest; the option is cached, so it is passed on every run.
+    # The configure step syncs and updates the submodules too. The option is
+    # cached, and the --latest of older installers left it OFF: pass ON on
+    # every run.
     cmake_flags=( -DCMAKE_BUILD_TYPE=Release -DEASYAI_BUILD_SERVICES=ON -DEASYAI_BUILD_TESTS=ON
                   -DEASYAI_WITH_WHISPER=$([[ $do_whisper -eq 1 ]] && echo ON || echo OFF)
-                  -DEASYAI_SUBMODULE_UPDATE=$([[ $do_latest -eq 1 ]] && echo OFF || echo ON) )
+                  -DEASYAI_SUBMODULE_UPDATE=ON )
     if [[ $do_llama_tools -eq 1 ]]; then
         cmake_flags+=( -DEASYAI_BUILD_LLAMA_TOOLS=ON )
     fi
@@ -1581,7 +1572,7 @@ if [[ $do_build -eq 1 ]]; then
 
     pushd "$easyai_dir" >/dev/null
     latest_hint=""
-    [[ $do_latest -eq 1 ]] && latest_hint=" — with --latest: upstream changed something easyai does not handle yet; run --upgrade without --latest to go back to the tested pins"
+    [[ "$llama_ref" == "latest" || "$whisper_ref" == "latest" ]] && latest_hint=" — with --llama-ref/--whisper-ref latest: upstream changed something easyai does not handle yet; run --upgrade without them to go back to the tested pins"
     cmake -S . -B build "${cmake_flags[@]}" || die "configure failed$latest_hint"
     log "building (jobs=$jobs)"
     cmake --build build -j "$jobs" || die "build failed$latest_hint"
@@ -1648,6 +1639,8 @@ if [[ $do_build -eq 1 ]]; then
     log "installing binaries to $install_prefix/bin"
     sudo install -Dm755 "$easyai_dir/build/easyai-server"  "$install_prefix/bin/easyai-server"
     sudo install -Dm755 "$easyai_dir/build/easy-code"      "$install_prefix/bin/easy-code"
+    # the terminal configurator of easyai.ini (same description as /models → Settings)
+    sudo install -Dm755 "$easyai_dir/build/easyai-config"  "$install_prefix/bin/easyai-config"
     sudo install -Dm755 "$easyai_dir/build/easyai-local"   "$install_prefix/bin/easyai-local"   || true
     sudo install -Dm755 "$easyai_dir/build/easyai-agent"   "$install_prefix/bin/easyai-agent"   || true
     sudo install -Dm755 "$easyai_dir/build/easyai-chat"    "$install_prefix/bin/easyai-chat"    || true
@@ -2505,7 +2498,10 @@ split_mode       = $split_mode
 # disk on demand, the rest of the model and the KV cache stay on the GPU,
 # and the CPU computes the routed experts from the page cache. A discrete
 # GPU also keeps the hot experts in VRAM (expert_cache = auto | off | size
-# in MiB; auto is off on an iGPU, where it was measured slower). gpu
+# in MiB; auto is off on an iGPU, where it was measured slower). An
+# integrated GPU with memory of its own (BIOS setting) counts with that
+# memory: a model that fits there loads whole, a bigger one keeps its
+# hot experts there (a very large context leaves less for them). gpu
 # forces the old path, paged forces paging. no_expert_prefetch = on stops
 # the read-ahead.
 memory_mode      = auto
@@ -3345,6 +3341,9 @@ Wants=network-online.target
 # service.  Inspect the journal (journalctl -u easyai-server) to see
 # why the two attempts failed, then 'sudo systemctl reset-failed' +
 # 'sudo systemctl start easyai-server' to try again.
+# A restart asked for in the dashboard is not counted: the server runs
+# 'systemctl reset-failed' first, which puts this counter back to zero
+# (three dashboard restarts within a minute used to stop the service).
 StartLimitBurst=2
 StartLimitIntervalSec=60
 

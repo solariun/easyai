@@ -23,9 +23,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -35,6 +37,7 @@
 #include <future>
 #include <regex>
 #include <sstream>
+#include <thread>
 
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -1379,6 +1382,27 @@ struct DlCb {
     ModelsEngine::DownloadStatus * st = nullptr; std::atomic<bool> * cancel = nullptr;
     std::uint64_t base = 0, total = 0;
 };
+// Dropped connections in a row, with no new byte between them, before a
+// download gives up.
+constexpr int kDlRetries = 8;
+// Failures of the connection, not of the request: the same request can work
+// a moment later.
+bool dl_worth_retrying(CURLcode rc) {
+    switch (rc) {
+        case CURLE_RECV_ERROR: case CURLE_SEND_ERROR: case CURLE_PARTIAL_FILE: case CURLE_GOT_NOTHING:
+        case CURLE_OPERATION_TIMEDOUT: case CURLE_COULDNT_CONNECT: case CURLE_COULDNT_RESOLVE_HOST:
+        case CURLE_SSL_CONNECT_ERROR: case CURLE_HTTP2: case CURLE_HTTP2_STREAM:
+            return true;
+        default:
+            return false;
+    }
+}
+// For tests only: EASYAI_DOWNLOAD_ATTEMPT_SECONDS cuts every attempt after
+// that many seconds, so a download has to continue from where it stopped.
+long dl_attempt_seconds() {
+    static const long v = [] { const char * e = std::getenv("EASYAI_DOWNLOAD_ATTEMPT_SECONDS"); return e ? std::atol(e) : 0L; }();
+    return v;
+}
 size_t file_write_cb(char * buf, size_t sz, size_t n, void * ud) {
     auto * c = static_cast<DlCb *>(ud);
     return std::fwrite(buf, 1, sz * n, c->fp);
@@ -1707,26 +1731,65 @@ void ModelsEngine::download_worker(int id, std::string repo, std::vector<RepoFil
         fs::path dest; if (!safe_in_dir(download_dir_, name, dest, err)) { ok = false; break; }
         std::string part = dest.string() + ".part";
         { std::lock_guard<std::mutex> lk(dl_mu_); st_.filename = name; }
-        std::FILE * fp = std::fopen(part.c_str(), "wb");
-        if (!fp) { ok = false; err = "cannot open " + part; break; }
-        CURL * c = curl_easy_init();
-        if (!c) { std::fclose(fp); ok = false; err = "curl_easy_init failed"; break; }
-        DlCb cb; cb.fp = fp; cb.mu = &dl_mu_; cb.st = &st_; cb.cancel = &cancel_; cb.base = completed; cb.total = grand_total;
         std::string url = "https://huggingface.co/" + repo + "/resolve/main/" + f.path;
-        curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, file_write_cb);
-        curl_easy_setopt(c, CURLOPT_WRITEDATA, &cb);
-        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xfer_cb);
-        curl_easy_setopt(c, CURLOPT_XFERINFODATA, &cb);
-        curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
-        apply_common_curl(c);
-        CURLcode rc = curl_easy_perform(c);
-        long code = 0; curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-        curl_easy_cleanup(c); std::fclose(fp);
+        // A dropped connection is not the end of a 15 GB file: what arrived
+        // stays in the .part file and the rest is asked for with a Range
+        // request. Attempts that brought new bytes do not count against the
+        // limit; kDlRetries in a row without any do.
+        std::uint64_t have = 0;          // bytes of this file already in .part
+        int idle_tries = 0;
+        CURLcode rc = CURLE_OK; long code = 0;
+        for (;;) {
+            std::FILE * fp = std::fopen(part.c_str(), have ? "ab" : "wb");
+            if (!fp) { rc = CURLE_WRITE_ERROR; err = "cannot open " + part; break; }
+            CURL * c = curl_easy_init();
+            if (!c) { std::fclose(fp); rc = CURLE_FAILED_INIT; err = "curl_easy_init failed"; break; }
+            DlCb cb; cb.fp = fp; cb.mu = &dl_mu_; cb.st = &st_; cb.cancel = &cancel_; cb.base = completed + have; cb.total = grand_total;
+            curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, file_write_cb);
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, &cb);
+            curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xfer_cb);
+            curl_easy_setopt(c, CURLOPT_XFERINFODATA, &cb);
+            curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
+            // a connection that delivers nothing for a minute is dead
+            curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+            curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L);
+            if (dl_attempt_seconds() > 0) curl_easy_setopt(c, CURLOPT_TIMEOUT, dl_attempt_seconds());
+            if (have) curl_easy_setopt(c, CURLOPT_RESUME_FROM_LARGE, (curl_off_t) have);
+            apply_common_curl(c);
+            rc = curl_easy_perform(c);
+            code = 0; curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+            curl_easy_cleanup(c); std::fclose(fp);
+            if (rc == CURLE_OK || rc == CURLE_ABORTED_BY_CALLBACK) break;
+
+            std::error_code se; std::uint64_t now = (std::uint64_t) fs::file_size(part, se); if (se) now = 0;
+            if (f.size_bytes > 0 && now == f.size_bytes) { rc = CURLE_OK; code = 200; break; }   // the last bytes did arrive
+            if (rc == CURLE_RANGE_ERROR || (f.size_bytes > 0 && now > f.size_bytes)) now = 0;   // no byte ranges there, or more than the file: start over
+            else if (!dl_worth_retrying(rc)) break;
+            if (now > have) idle_tries = 0;
+            if (++idle_tries > kDlRetries) break;
+            easyai::log::write("[models] download #%d: %s at %.1f%% of %s — %s (attempt %d of %d without new data)\n",
+                               id, curl_easy_strerror(rc),
+                               f.size_bytes ? (double) now * 100.0 / (double) f.size_bytes : 0.0, name.c_str(),
+                               now ? "asking for the rest" : "starting over", idle_tries, kDlRetries);
+            have = now;
+            for (int w = 0; w < 10 * std::min(idle_tries, 10) && !cancel_.load(); ++w)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (cancel_.load()) { rc = CURLE_ABORTED_BY_CALLBACK; break; }
+        }
+        if (!err.empty()) { std::remove(part.c_str()); ok = false; break; }
         if (rc == CURLE_ABORTED_BY_CALLBACK) { std::remove(part.c_str()); ok = false; err = "cancelled"; break; }
         if (rc != CURLE_OK) { std::remove(part.c_str()); ok = false; err = std::string("curl: ") + curl_easy_strerror(rc); break; }
         if (code >= 400) { std::remove(part.c_str()); ok = false; err = "HTTP " + std::to_string(code); break; }
+        if (f.size_bytes > 0) {   // a file that is not the size HuggingFace lists is not the file
+            std::error_code se; const std::uint64_t got = (std::uint64_t) fs::file_size(part, se);
+            if (se || got != f.size_bytes) {
+                std::remove(part.c_str()); ok = false;
+                err = "the file arrived with " + std::to_string(se ? 0 : got) + " bytes, " + std::to_string(f.size_bytes) + " expected";
+                break;
+            }
+        }
         std::error_code ec; fs::rename(part, dest, ec);
         if (ec) { std::remove(part.c_str()); ok = false; err = "rename failed: " + ec.message(); break; }
         std::uint64_t sz = f.size_bytes; if (sz == 0) { std::error_code se; sz = (std::uint64_t) fs::file_size(dest, se); if (se) sz = 0; }

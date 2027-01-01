@@ -1,3 +1,6 @@
 [submodule "third_party/Graphicx"]
 	path = third_party/Graphicx
 	url = https://github.com/solariun/Graphicx.git
+[submodule "third_party/INIx"]
+	path = third_party/INIx
+	url = https://github.com/solariun/INIx.git

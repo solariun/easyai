@@ -512,6 +512,8 @@ class Engine {
         double prompt_ms          = 0.0; // total prompt-eval wall time
         double predicted_ms       = 0.0; // total generation wall time
         int    n_ctx_used         = 0;   // tokens currently in the KV cache
+        int    n_drafted          = 0;   // speculation: draft tokens proposed
+        int    n_draft_accepted   = 0;   // … and accepted by the model
     };
     PerfData perf_data()  const;
     void     perf_reset();
