@@ -59,6 +59,13 @@ name="dashboard restart clears the start counter"; check grep -q 'cmds.push_back
 name="dashboard: no bare systemctl action left";   check test "$(grep -c 'run_capture({sc, action, name' "$server_cpp")" = 0
 name="dashboard actions go through run_action";    check test "$(grep -c 'admin::run_action(sc, name, action, err)' "$server_cpp")" = 2
 name="unit keeps its crash limit";                 check test "$(server_unit | grep -cE '^StartLimitBurst=2$')" = 1
+# 2027-01-01: the aarch64 and armhf CI jobs failed because the build ran a
+# program it had just compiled (for the target). Generated sources come from
+# `cmake -P` scripts; no COMMAND may name one of the build's own programs.
+cmakelists="$here/../CMakeLists.txt"
+name="build runs none of its own programs";  check test "$(grep -cE '^[[:space:]]*COMMAND[[:space:]]+easyai' "$cmakelists")" = 0
+name="INIx assets come from a cmake script"; check grep -q -- '-P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/inix_embed.cmake' "$cmakelists"
+name="the embed script is there";            check test -f "$here/../cmake/inix_embed.cmake"
 name="purge drops wants links"; check grep -qF '/etc/systemd/system/*.wants/"$unit"' "$script"
 name="espeak never automatic";  check test "$(grep -c 'engine = espeak after apt' "$script")" = 0
 name="model ownership pass";    check grep -q 'chown -h -c "\$service_user":"\$service_group"' "$script"

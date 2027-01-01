@@ -230,6 +230,16 @@ throwaway unit on systemd 257 (three restarts failed before, six in a
 row pass now) and on the installed server: four restarts in 18 s, the
 service stayed up. It takes effect with the next `--upgrade`.
 
+**`--upgrade`, run for real.** With the box one easyai commit behind
+GitHub, llama.cpp on the old pin and the INIx submodule one commit back,
+`--upgrade` brought all three to the tested versions, built, passed the
+tests and installed; the settings file was left alone.
+
+**ARM builds.** The aarch64 and armhf CI jobs failed since the
+configurator came in: the build compiled a small program and ran it, which
+a cross build cannot do. A CMake script writes the same file now
+(`cmake/inix_embed.cmake`). Checked on x86; the ARM jobs are the proof.
+
 **Context.** The context is paid in GPU memory, and on a small GPU that
 memory is what makes a paged model fast (the expert cache). Qwen4 35B
 UD-Q4_K_M on a Radeon 680M with 16 GiB of its own:
@@ -239,13 +249,16 @@ UD-Q4_K_M on a Radeon 680M with 16 GiB of its own:
 | 524288 | off | 7.0 / 6.6 tok/s | 92 / 70 s |
 | 262144 | off | 6.5 / 7.9 | 91 / 71 s |
 | 262144 | 5.1 GiB, forced (`expert_cache = 5200`) | 7.6 / 8.0 | 72 / 52 s |
+| 262144, quarter rule | 6.0 GiB, automatic | 7.5 / 9.5 | 58 / 56 s |
 | 131072 | 8.2 GiB, automatic | 10.0 / 10.3 | 51 / 39 s |
 
 Halving 524288 to 262144 changed nothing by itself: the automatic rule
 wanted a cache of at least a third of the experts, and 262144 leaves room
 for 26 %. Since that 26 % cache measured a little better than none, **the
 rule is now a quarter**, so `expert_cache = auto` turns the cache on at
-262144 for this model. Not measured on the installed server yet. The
+262144 for this model. Measured on the installed server: a 6.0 GiB cache
+by itself, **7.5 / 9.5 tok/s and 58 / 56 s before the first token**
+(6.5 / 7.9 and 91 / 71 s without), no GPU reset, two questions. The
 third had a second reason, which stays a risk: another model (Nemotron
 30B, on the llama.cpp of 2026-12-19) crawled and reset the GPU with a
 26 % cache. `expert_cache = off` turns the cache off. Details:

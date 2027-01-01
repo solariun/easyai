@@ -441,18 +441,23 @@ if (EASYAI_BUILD_SERVICES)
         message(FATAL_ERROR "easyai: third_party/INIx is missing — run "
                             "`git submodule update --init third_party/INIx`")
     endif()
-    # the editor's page files become C++ arrays (INIx's own tools/embed.cpp)
-    add_executable(easyai-inix-embed ${EASYAI_INIX_DIR}/tools/embed.cpp)
+    # The editor's page files become C++ arrays.  A CMake script writes what
+    # INIx's own tools/embed.cpp writes: a program built here is built for
+    # the target, and in a cross build (aarch64, armhf) it cannot run on the
+    # build machine.
     set(EASYAI_INIX_WEB
         ${EASYAI_INIX_DIR}/web/inix-editor.js
         ${EASYAI_INIX_DIR}/web/inix-editor.css
         ${EASYAI_INIX_DIR}/web/inix-page.html)
     set(EASYAI_INIX_GEN ${CMAKE_CURRENT_BINARY_DIR}/inix-gen)
+    string(REPLACE ";" "|" EASYAI_INIX_WEB_ARG "${EASYAI_INIX_WEB}")
     add_custom_command(
         OUTPUT  ${EASYAI_INIX_GEN}/Assets.h
         COMMAND ${CMAKE_COMMAND} -E make_directory ${EASYAI_INIX_GEN}
-        COMMAND easyai-inix-embed ${EASYAI_INIX_GEN}/Assets.h ${EASYAI_INIX_WEB}
-        DEPENDS easyai-inix-embed ${EASYAI_INIX_WEB}
+        COMMAND ${CMAKE_COMMAND} -DOUT=${EASYAI_INIX_GEN}/Assets.h "-DFILES=${EASYAI_INIX_WEB_ARG}"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/inix_embed.cmake
+        DEPENDS ${EASYAI_INIX_WEB} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/inix_embed.cmake
+        COMMENT "[easyai] embed the INIx editor's page files"
         VERBATIM)
     file(GLOB EASYAI_INIX_SOURCES ${EASYAI_INIX_DIR}/src/*.cpp)
     add_library(easyai-inix STATIC ${EASYAI_INIX_SOURCES} ${EASYAI_INIX_GEN}/Assets.h)

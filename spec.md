@@ -888,8 +888,9 @@ the B-tree question twice, `reasoning_effort = max`):
 | `context` | GPU expert cache | Generation (tok/s) | Prompt (4 103 tokens) | GPU's own memory used |
 |---|---|---|---|---|
 | 524288 | off (rule) | 7.0 / 6.6 | 92 / 70 s | — |
-| **262144** (installed now) | off (rule: 5.1 GiB would be 26 % of the experts) | 6.5 / 7.9 | 91 / 71 s | 9.7 of 16 GiB |
+| 262144 | off (the one-third rule: 5.1 GiB would be 26 % of the experts) | 6.5 / 7.9 | 91 / 71 s | 9.7 of 16 GiB |
 | 262144 | 5.1 GiB, forced with `expert_cache = 5200` | 7.6 / 8.0 | 72 / 52 s | 14.8 of 16 GiB |
+| **262144** (installed now, quarter rule) | 6.0 GiB (automatic) | 7.5 / 9.5 | 58 / 56 s | 15.8 of 16 GiB |
 | 131072 | 8.2 GiB (automatic) | 10.0 / 10.3 | 51 / 39 s | 15.8 of 16 GiB |
 
 (32768 on the Coder file of the same family: 11.4 cold, 14–17 warm, above.)
@@ -917,11 +918,45 @@ the B-tree question twice, `reasoning_effort = max`):
   that it can change: Qwen4 35B UD and Coder, at contexts of roughly
   150 000 to 280 000 tokens. Nemotron 120B, Qwen 177B and Mistral 5 Nano
   have too many experts for a quarter to fit in 16 GiB.
-- **Not proven yet**: the installed server turning the cache on by itself
-  at 262144, and its speed. After the next install.
+- **Measured on the installed server** (after the `--upgrade` of the same
+  day, `expert_cache = auto`, `context = 262144`): the load says "GPU
+  expert cache in the GPU's own memory", 6.0 GiB (31 % of the experts,
+  3 293 slots; more than the 5.2 GiB estimated above because the real
+  work buffers are smaller than the dry run's), 15.8 of 16 GiB of the
+  GPU's own memory in use. **7.5 / 9.5 tok/s, 58 / 56 s before the first
+  token**, against 6.5 / 7.9 and 91 / 71 s without a cache. No GPU reset.
+  Two questions.
 - The third question (Python) thought for the whole 900 s without an
   answer at 262144 with `reasoning_effort = max`; not a speed number.
 - No GPU reset in any of these runs.
+
+### 2027-01-01 — cross builds: no program of the build is run by the build
+
+**What was wrong.** The CI jobs `build-linux-aarch64` and
+`build-linux-armhf` failed in the Build step on `76b41de` and `3076fa0`
+(x86_64 passed; all three passed on `20253cd`). The INIx page files were
+turned into C++ arrays by INIx's `tools/embed.cpp`, compiled in the same
+build and then run. In a cross build that program is an ARM binary and
+the x86 build machine cannot run it.
+
+**Rule.** Nothing the build compiles is run during the build. Generated
+sources come from CMake scripts (`cmake -P`), as the webui assets already
+did with `cmake/xxd.cmake`.
+
+**Where.** `cmake/inix_embed.cmake` writes `inix-gen/Assets.h` (the names
+and layout of `tools/embed.cpp`: `asset_<file>`, one 0 after the data,
+`asset_<file>_size`); `CMakeLists.txt` calls it and no longer builds
+`easyai-inix-embed`.
+
+**Proven.** The script's arrays are byte for byte those of the program
+and of the three source files (compared by a script); the build is clean
+and `ctest` passes 11 of 11 with the script-made header; no other
+`COMMAND` in `CMakeLists.txt` runs a target (`tests/test_installer.sh`
+checks it).
+
+**Not proven.** The cause was found by reading the build files: GitHub
+does not give the job log without a login, and no cross compiler is on
+`ai`. The ARM jobs passing is the proof, after the push.
 
 ### 2027-01-01 — a restart asked for in the dashboard no longer counts against the start limit
 
@@ -978,8 +1013,11 @@ throwaway unit).
 - Mistral 5 Nano: see "Moved to llama.cpp `6ea86e8`" above — it runs
   now, at about 2 tok/s.
 - The quarter rule for the GPU cache (2027-01-01 above): measured on one
-  model with a forced cache; the automatic choice on the installed
-  server, and any other model in the 25–33 % band, not measured.
+  model, two questions; any other model in the 25–33 % band and a long
+  conversation with the GPU's own memory 98 % full are not measured.
+- The CI fix of 2027-01-01 (below) rests on reading the build files: the
+  failing log could not be read. Whether the aarch64 and armhf jobs pass
+  is known only after the push.
 - `rope_scaling = yarn`, `rope_freq_scale = 4` in the installed file:
   Qwen4 is trained for 1 048 576 tokens, so no stretching is needed at
   262 144; the log says "custom YaRN scaling detected … n_ctx_train
@@ -2257,8 +2295,18 @@ it". Rules:
 and that submodule's own submodule to the newly recorded commits; a
 submodule checked out one commit further returns to the recorded one;
 `--llama-ref latest` moves a pinned checkout to the tip and a pin moves it
-back; fresh clone + latest. Not run: a real `--upgrade` from GitHub with
-this installer (nothing is pushed yet).
+back; fresh clone + latest.
+
+**Run for real on 2027-01-01** (`ai`, after the push of `3076fa0`). The
+box was set back first: easyai one commit behind GitHub (`76b41de`),
+llama.cpp on the old pin (`6e57182`), the INIx submodule one commit back
+(`3238dcc`). `install_easyai_server.sh --upgrade --easyai-dir … --no-assistant
+--no-model` fast-forwarded easyai to `3076fa0`, checked llama.cpp out at
+`6ea86e8` and whisper.cpp at its pin, put INIx back on the recorded
+`76eb21d`, built, passed the 11 tests, installed and restarted. Afterwards
+the installed server is byte for byte the build, the unit is active and
+the settings file is unchanged. Not tried: a fresh clone on another box,
+and an upgrade with local changes in the way.
 
 **2026-12-19 `--latest` (superseded 2026-12-31, above; kept as the record
 of what it did).** Gustavo, 2026-12-19: "add a code to make upgrade
